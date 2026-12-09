@@ -1,0 +1,69 @@
+# pixloop MVP v0.1 配置文件
+# 支持使用 ${ENV_VAR} 引用环境变量，避免在配置文件中明文存放 API Key。
+
+comfyui:
+  base_url: "http://127.0.0.1:8188"
+  timeout_seconds: 300
+  poll_interval_seconds: 1.5
+
+vlm:
+  # OpenAI 兼容接口地址（可切换 OpenAI / Gemini OpenAI 兼容端 / DeepSeek / 本地或中转反代）
+  base_url: "https://api.openai.com/v1"
+  api_key: "${PIXLOOP_VLM_API_KEY}"
+  model: "gpt-4o-mini"
+  timeout_seconds: 90
+  temperature: 0.1
+  max_image_size: 1024
+  jpeg_quality: 85
+
+workflow:
+  path: "workflows/workflow_api.json"
+  # 可选：手动指定节点 ID。留空时由 workflow_patcher 自动从 KSampler 向上游追踪识别。
+  node_map:
+    sampler: null
+    positive: null
+    negative: null
+    latent: null
+    save: null
+
+bounds:
+  cfg:
+    min: 2.0
+    max: 10.0
+    max_step_delta: 1.5
+  steps:
+    min: 15
+    max: 50
+    max_step_delta: 8
+  max_negative_additions: 12
+
+loop:
+  max_rounds: 4
+  pass_score: 8.0
+  preset: "anime_character"
+  output_dir: "outputs"
+  embed_images_in_report: false
+
+presets:
+  anime_character:
+    description: "二次元角色插画质检（重点关注手部、人体解剖、脸部五官、画面伪影与提示词一致性）"
+    focus_dimensions:
+      - anatomy
+      - hands
+      - face
+      - prompt_adherence
+      - aesthetics
+    extra_instructions: >
+      重点检查手指数量与关节结构（多指、融合、爪状变形）、肢体比例、眼神与五官崩坏、
+      背景伪影或文字乱码。若存在明显手部或解剖严重缺陷，overall_score 不得高于 6.5。
+
+  general:
+    description: "通用图像质量检测（构图、清晰度、伪影、提示词匹配度）"
+    focus_dimensions:
+      - prompt_adherence
+      - composition
+      - clarity
+      - artifacts
+      - aesthetics
+    extra_instructions: >
+      综合评估画面是否准确符合提示词描述、是否存在畸变/模糊/多余物体/构图割裂等问题。
