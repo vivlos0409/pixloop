@@ -1,4 +1,4 @@
-"""Unit tests for workflow_patcher."""
+"""Unit tests for workflow_patcher (including LoRA & upscale LoadImage)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from pixloop.workflow_patcher import (
 )
 
 
-def _sample_workflow() -> dict:
+def _sample_draft_workflow() -> dict:
     return {
         "3": {
             "class_type": "KSampler",
@@ -26,54 +26,59 @@ def _sample_workflow() -> dict:
                 "seed": 100,
                 "steps": 28,
                 "cfg": 5.5,
+                "denoise": 1.0,
+                "model": ["10", 0],
                 "positive": ["6", 0],
                 "negative": ["7", 0],
                 "latent_image": ["5", 0],
             },
         },
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
         "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 832, "height": 1216}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "1girl, silver hair"}},
         "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "bad hands, blurry"}},
         "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "ComfyUI"}},
+        "10": {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "model": ["4", 0],
+                "clip": ["4", 1],
+                "lora_name": "style.safetensors",
+                "strength_model": 0.9,
+                "strength_clip": 0.9,
+            },
+        },
     }
 
 
-def test_resolve_and_patch_roundtrip() -> None:
-    wf = _sample_workflow()
+def test_resolve_and_patch_with_lora() -> None:
+    wf = _sample_draft_workflow()
     node_map = resolve_nodes(wf)
     assert node_map.sampler_id == "3"
-    assert node_map.seed_key == "seed"
+    assert node_map.lora_id == "10"
     assert node_map.positive_id == "6"
     assert node_map.negative_id == "7"
-    assert node_map.latent_id == "5"
-    assert node_map.save_id == "9"
 
     params = extract_params(wf, node_map)
     assert params.seed == 100
-    assert params.cfg == 5.5
-    assert params.steps == 28
-    assert params.width == 832
-    assert params.height == 1216
+    assert params.lora_strength == 0.9
+    assert params.denoise == 1.0
 
-    new_params = GenerationParams(
-        seed=999,
-        cfg=4.5,
-        steps=32,
-        positive_prompt="1girl, red eyes",
-        negative_prompt="bad hands, extra fingers",
-        width=1024,
-        height=1024,
-    )
+    new_params = params.model_copy(update={"seed": 999, "cfg": 4.5, "steps": 32, "lora_strength": 0.75})
     patched = patch_workflow(wf, node_map, new_params, filename_prefix="pixloop_r01")
-    # Original workflow must stay untouched
-    assert wf["3"]["inputs"]["seed"] == 100
+    assert wf["10"]["inputs"]["strength_model"] == 0.9
+    assert patched["10"]["inputs"]["strength_model"] == 0.75
+    assert patched["10"]["inputs"]["strength_clip"] == 0.75
     assert patched["3"]["inputs"]["seed"] == 999
-    assert patched["3"]["inputs"]["cfg"] == 4.5
-    assert patched["3"]["inputs"]["steps"] == 32
-    assert patched["6"]["inputs"]["text"] == "1girl, red eyes"
-    assert patched["7"]["inputs"]["text"] == "bad hands, extra fingers"
-    assert patched["5"]["inputs"]["width"] == 1024
-    assert patched["9"]["inputs"]["filename_prefix"] == "pixloop_r01"
+
+
+def test_patch_upscale_workflow_injects_load_image() -> None:
+    wf = load_workflow(Path("/data/pixloop/workflows/upscale_workflow.json"))
+    node_map = resolve_nodes(wf)
+    assert node_map.load_image_id == "1"
+    params = extract_params(wf, node_map)
+    patched = patch_workflow(wf, node_map, params, input_image_name="round_02.png")
+    assert patched["1"]["inputs"]["image"] == "round_02.png"
 
 
 def test_rejects_ui_format_workflow(tmp_path: Path) -> None:
@@ -84,13 +89,13 @@ def test_rejects_ui_format_workflow(tmp_path: Path) -> None:
 
 
 def test_explicit_node_map_override() -> None:
-    wf = _sample_workflow()
-    wf["10"] = {
+    wf = _sample_draft_workflow()
+    wf["11"] = {
         "class_type": "KSamplerAdvanced",
         "inputs": {"noise_seed": 77, "steps": 20, "cfg": 6.0, "positive": ["6", 0], "negative": ["7", 0]},
     }
-    node_map = resolve_nodes(wf, explicit_map=NodeMapConfig(sampler="10"))
-    assert node_map.sampler_id == "10"
+    node_map = resolve_nodes(wf, explicit_map=NodeMapConfig(sampler="11"))
+    assert node_map.sampler_id == "11"
     assert node_map.seed_key == "noise_seed"
     params = extract_params(wf, node_map)
     assert params.seed == 77

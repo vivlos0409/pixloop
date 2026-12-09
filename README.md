@@ -1,39 +1,45 @@
 # pixloop
 
-> 本地 **ComfyUI 生图 + 云端 VLM 自动视觉质检重绘闭环** CLI 工具（MVP v0.1）
+> 本地 **ComfyUI 生图 + 云端 VLM 自动视觉质检重绘闭环** CLI 工具（完整进阶版 v0.2.0）
 
 ## 项目简介
 
-在使用本地 ComfyUI 批量出图或调试工作流时，往往需要人工反复肉眼检查手部崩坏、解剖异常、伪影或提示词偏离，再手动修改 Seed、CFG、Steps 或 Negative Prompt 重新抽卡。
+在使用本地 ComfyUI 批量出图或调试工作流时，往往需要人工反复肉眼排查手部崩坏、解剖异常、风格漂移、伪影或提示词偏离，再手动修改 Seed、CFG、Steps、LoRA 权重或 Negative Prompt 重新抽卡。
 
-`pixloop` 将这一过程自动化：它通过本地 ComfyUI API 执行生图，将生成图压缩后发送至云端多模态视觉模型（VLM，兼容 OpenAI 接口，不占用本地显存）进行结构化视觉质检与打分；若未达标，则由受控调参引擎在安全边界内自动修正参数并触发下一轮重绘，直至达到质量阈值或触达最大轮次，最终生成一份可离线打开的 **HTML 对比报告**，完整记录每一轮的图像、参数变化、评分与缺陷诊断。
+`pixloop` 将这一过程工程化、自动化：它通过本地 ComfyUI HTTP + WebSocket API 执行生图，将生成图压缩后发送至云端多模态视觉模型（VLM，OpenAI 兼容接口，不占用本地显存）进行结构化打分与缺陷诊断；支持**动态调参（Seed / CFG / Steps / LoRA 权重 / Negative Prompt）、两阶段高清放大、参考图一致性校验、实时落盘与断点续跑、批量抽卡 Top-K 自动精选**，并在结束后生成离线单文件 **HTML 对比报告**。
 
 ## 工作流闭环
 
 ```text
-workflow_api.json
-       │
-       ▼
-[Workflow Patcher] ── 注入 Seed / CFG / Steps / Positive & Negative Prompt
-       │
-       ▼
+draft_workflow.json (+ 可选参考图)
+         │
+         ▼
+[Workflow Patcher] ── 注入 Seed / CFG / Steps / LoRA 权重 / Positive & Negative Prompt
+         │
+         ▼
 [ComfyUI Client]   ── HTTP 提交 + WebSocket 监听进度（支持 HTTP 轮询回退）
-       │
-       ▼
-[VLM Inspector]    ── Pillow 等比压缩 → JPEG Base64 → 云端 VLM 结构化 JSON 质检
-       │
-       ├── 达标（分数 >= 阈值且无高严重度缺陷）──▶ 输出最佳图 + HTML 对比报告
-       │
-       └── 未达标 & 未超最大轮次 ──▶ [Parameter Tuner] 边界裁剪调参 ──▶ 下一轮重绘
+         │
+         ▼
+[VLM Inspector]    ── Pillow 等比压缩 → 云端 VLM 结构化质检（含参考图一致性打分）
+         │
+         ├── 未达标 & 未超最大轮次 ──▶ [Parameter Tuner] 边界裁剪调参 ──▶ 落盘并重绘
+         │
+         └── 达标 ──▶（可选）上传达标图至 ComfyUI → [Stage 2: upscale_workflow.json] 高清放大/细节修复
+                                                                  │
+                                                                  ▼
+                                                        HTML 对比报告 + 最佳产物
 ```
 
 ## 核心特性
 
-- **零本地显存占用的视觉质检**：VLM 默认通过 OpenAI 兼容 API 调用云端模型（可灵活切换 OpenAI、Gemini OpenAI 兼容端、DeepSeek 或自建反代），图片发送前自动等比缩放并压缩为 JPEG Base64。
-- **动态工作流解析与补丁**：自动识别 ComfyUI API 格式工作流中的 `KSampler` / `KSamplerAdvanced` 及上游 Positive / Negative 文本节点、Latent 与 SaveImage 节点，也支持在 `config.yaml` 中通过 `node_map` 显式指定节点 ID。
-- **安全边界保护的调参状态机**：结合 VLM 返回的结构化缺陷与调参建议，自动调整 `Seed / CFG / Steps / Negative Prompt`，并严格执行单步步幅上限、全局范围裁剪、负面词去重与累计数量上限，防止参数失控或原地死循环。
-- **内置质检预设**：提供 `anime_character`（重点检查手部、解剖、五官、伪影与提示词一致）与 `general` 预设，可在 `config.yaml` 中自由扩展。
-- **单文件离线 HTML 对比报告**：无外部 CDN 依赖，集中展示任务摘要、最佳轮次高亮、每轮图像（支持点击放大灯箱）、参数详情、分项评分条、缺陷严重度标签、VLM 评语及下轮调参决策。
+- **零本地显存占用的视觉质检**：VLM 默认调用 OpenAI 兼容云端 API（支持 OpenAI / Gemini OpenAI 兼容端 / Claude 网关 / DeepSeek / 自建反代），图片发送前自动等比缩放为 JPEG Base64，内置 JSON 容错解析（处理 markdown 代码块、尾逗号、缺省字段与 `response_format` 降级）。
+- **两阶段高清放大路由**：阶段一使用 `draft_workflow.json` 低清快速抽卡质检，达标后自动通过 `/upload/image` 上传至 ComfyUI 并触发阶段二 `upscale_workflow.json` 高清放大与细节修复（可选终检）。
+- **参考图一致性校验**：传入 `--reference <path>` 时，将参考图与生成图一并交由 VLM 对比人物/画风/服饰一致性，输出 `reference_similarity` 分数并纳入达标门控。
+- **动态工作流解析与 LoRA 权重映射**：自动识别 `KSampler` / `KSamplerAdvanced`、上游 Positive/Negative 文本节点、`LoraLoader` / `LoraLoaderModelOnly`、`EmptyLatentImage`、`LoadImage` 与 `SaveImage`，亦支持在 `config.yaml` 中显式覆盖 `node_map`。
+- **安全边界保护的调参引擎**：对 `CFG / Steps / LoRA 权重` 严格执行单步步幅上限与全局 `[min, max]` 裁剪，对负面词去重并设累计数量上限。
+- **实时落盘与断点续跑**：每轮结束后立即持久化 `run_summary.json`（含下一轮参数、已用种子与状态），异常中断后可通过 `pixloop resume <run_dir>` 无缝续跑。
+- **批量抽卡与 Top-K 自动精选**：`pixloop batch` 连续抽取 N 张不同 Seed 候选图，由 VLM 统一打分排序，自动将 Top-K 复制归档至 `top_k/`（可选对 Top-K 自动执行阶段二放大）并生成批量对比 HTML 报告。
+- **Rich 终端展示与自包含 HTML 报告**：终端实时展示进度条与结果表格；HTML 报告无外部 CDN 依赖，离线可开。
 
 ## 快速开始
 
@@ -53,8 +59,10 @@ pip install -e ".[dev]"
 
 ### 2. 配置工作流与 VLM
 
-1. 在 ComfyUI 中开启 Dev Mode，使用 **Save (API Format)** 导出工作流覆盖 `workflows/workflow_api.json`。
-2. 在环境变量中设置 VLM API Key，并按需修改 `config.yaml` 中的 `comfyui.base_url`、`vlm.base_url`、`vlm.model` 与调参边界：
+1. 在 ComfyUI 中开启 Dev Mode，使用 **Save (API Format)** 导出工作流：
+   - 阶段一低清抽卡工作流覆盖 `workflows/draft_workflow.json`
+   - （可选）阶段二高清放大工作流覆盖 `workflows/upscale_workflow.json`
+2. 配置环境变量并按需编辑 `config.yaml`：
 
 ```bash
 export PIXLOOP_VLM_API_KEY="your-api-key"
@@ -63,44 +71,41 @@ export PIXLOOP_VLM_API_KEY="your-api-key"
 ### 3. 常用命令
 
 ```bash
-# 在新目录生成模板 config.yaml 与占位 workflow_api.json
-pixloop init
+# 1) 检查工作流节点自动识别与初始参数（含 LoRA / LoadImage）
+pixloop inspect-workflow workflows/draft_workflow.json
 
-# 检查工作流节点识别结果与初始参数
-pixloop inspect-workflow workflows/workflow_api.json
+# 2) 测试云端 VLM 连通性与结构化输出（支持 --reference 测一致性对比）
+pixloop test-vlm path/to/sample.png --reference path/to/ref.png
 
-# 测试云端 VLM 连通性与结构化 JSON 质检输出
-pixloop test-vlm path/to/sample.png
+# 3) 运行单任务自动质检重绘闭环（可启用两阶段放大与参考图校验）
+pixloop run --max-rounds 4 --pass-score 8.0 --upscale --reference path/to/ref.png
 
-# 运行完整生图 -> 质检 -> 调参重绘闭环
-pixloop run --max-rounds 4 --pass-score 8.0
+# 4) 异常中断后断点续跑
+pixloop resume outputs/run_20261209_230000
 
-# 命令行临时覆盖提示词与采样参数
-pixloop run --prompt "1girl, silver hair, holding a fan" --cfg 5.0 --steps 30 --seed 12345
+# 5) 批量抽卡 8 张并自动精选 Top-2（可选对 Top-2 执行高清放大）
+pixloop batch --count 8 --top-k 2 --upscale-top-k
 ```
-
-每次运行的产物保存在 `outputs/<run_id>/`：
-- `round_01.png`, `round_02.png`, ...（各轮生成图）
-- `run_summary.json`（完整结构化元数据）
-- `report.html`（可视化对比报告）
 
 ## 目录结构
 
 ```text
 pixloop/
-├── config.yaml               # ComfyUI 地址、VLM API 配置、调参边界、质检预设
+├── config.yaml                   # ComfyUI 地址、VLM API 配置、参数安全边界、质检预设
 ├── workflows/
-│   └── workflow_api.json     # ComfyUI API 格式工作流（占位模板）
+│   ├── draft_workflow.json       # 阶段一：低清快速抽卡工作流（API Format，含 LoRA）
+│   └── upscale_workflow.json     # 阶段二：达标后的高清放大/细节修复工作流（API Format）
 ├── src/pixloop/
-│   ├── cli.py                # CLI 入口（run / init / test-vlm / inspect-workflow）
-│   ├── config.py             # 配置模型与 YAML / 环境变量加载
-│   ├── models.py             # 核心数据模型
-│   ├── comfy_client.py       # ComfyUI HTTP + WebSocket 客户端
-│   ├── workflow_patcher.py   # 工作流节点自动追踪与参数补丁
-│   ├── vlm_inspector.py      # 图片压缩、Base64 编码、VLM 结构化 JSON 质检
-│   ├── controller.py         # 状态机与边界保护调参引擎
-│   └── reporter.py           # 单文件 HTML 对比报告生成
-├── tests/                    # 单元测试
+│   ├── cli.py                    # CLI 入口（run / batch / resume / test-vlm / inspect-workflow）
+│   ├── config.py                 # 配置模型与 YAML / 环境变量加载
+│   ├── models.py                 # 核心数据模型（单任务 / 断点状态 / 批量 Top-K）
+│   ├── comfy_client.py           # ComfyUI HTTP + WebSocket 客户端（含上传与下载）
+│   ├── workflow_patcher.py       # 工作流节点自动解析与补丁（含 LoRA 权重与 LoadImage）
+│   ├── vlm_inspector.py          # 图片压缩、参考图对比、JSON 容错解析
+│   ├── controller.py             # 核心状态机、调参引擎、两阶段路由与断点续跑
+│   ├── batch_runner.py           # 批量抽卡与 Top-K 自动精选引擎
+│   └── reporter.py               # 单任务与批量自包含 HTML 对比报告生成
+├── tests/                        # 单元测试
 ├── pyproject.toml
 └── README.md
 ```

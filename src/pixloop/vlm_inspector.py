@@ -1,4 +1,4 @@
-"""VLM visual inspection client (OpenAI-compatible API, structured JSON output)."""
+"""VLM visual inspection client (OpenAI-compatible API, reference comparison, fault-tolerant JSON)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from pixloop.models import GenerationParams, InspectionResult
 logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 
 class VLMInspectionError(RuntimeError):
@@ -46,63 +47,144 @@ def encode_image_to_data_url(
     return f"data:image/jpeg;base64,{b64}", encoded_size
 
 
+def _try_parse_json_dict(candidate: str) -> dict[str, Any] | None:
+    for text in (candidate, _TRAILING_COMMA_RE.sub(r"\1", candidate)):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Extract and parse a JSON object from raw VLM text (handles markdown fences)."""
+    """Extract and parse a JSON object from raw VLM text with fault tolerance."""
     stripped = text.strip()
     if not stripped:
         raise VLMInspectionError("VLM returned an empty response.")
 
-    # Direct parse
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
+    parsed = _try_parse_json_dict(stripped)
+    if parsed is not None:
+        return parsed
 
-    # Fenced code block
     fence_match = _CODE_FENCE_RE.search(stripped)
     if fence_match:
-        try:
-            parsed = json.loads(fence_match.group(1))
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
+        parsed = _try_parse_json_dict(fence_match.group(1))
+        if parsed is not None:
+            return parsed
 
-    # Fallback: outermost braces
     first_brace = stripped.find("{")
     last_brace = stripped.rfind("}")
     if first_brace != -1 and last_brace > first_brace:
-        candidate = stripped[first_brace : last_brace + 1]
-        try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
+        parsed = _try_parse_json_dict(stripped[first_brace : last_brace + 1])
+        if parsed is not None:
+            return parsed
 
     raise VLMInspectionError(
         f"Failed to parse JSON object from VLM response: {stripped[:300]}"
     )
 
 
-def build_system_prompt(preset: PresetConfig, pass_score: float) -> str:
+def _coerce_raw_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize minor VLM schema deviations before Pydantic validation."""
+    data = dict(raw)
+
+    # Clamp overall_score into [0, 10] if slightly out of range or stringified
+    if "overall_score" in data:
+        try:
+            score = float(data["overall_score"])
+            data["overall_score"] = max(0.0, min(10.0, score))
+        except (TypeError, ValueError):
+            data["overall_score"] = 0.0
+    else:
+        data["overall_score"] = 0.0
+
+    data.setdefault("passed", False)
+
+    if data.get("reference_similarity") is not None:
+        try:
+            sim = float(data["reference_similarity"])
+            data["reference_similarity"] = max(0.0, min(10.0, sim))
+        except (TypeError, ValueError):
+            data["reference_similarity"] = None
+
+    if isinstance(data.get("dimension_scores"), dict):
+        cleaned_dims: dict[str, float] = {}
+        for k, v in data["dimension_scores"].items():
+            try:
+                cleaned_dims[str(k)] = max(0.0, min(10.0, float(v)))
+            except (TypeError, ValueError):
+                continue
+        data["dimension_scores"] = cleaned_dims
+    else:
+        data["dimension_scores"] = {}
+
+    if isinstance(data.get("defects"), list):
+        cleaned_defects: list[dict[str, Any]] = []
+        for item in data["defects"]:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity", "medium")).lower().strip()
+            if sev not in ("low", "medium", "high"):
+                sev = "medium"
+            cleaned_defects.append(
+                {
+                    "category": str(item.get("category", "other")),
+                    "severity": sev,
+                    "description": str(item.get("description", "")),
+                }
+            )
+        data["defects"] = cleaned_defects
+    else:
+        data["defects"] = []
+
+    if not isinstance(data.get("suggested_adjustments"), dict):
+        data["suggested_adjustments"] = {}
+    else:
+        adj = dict(data["suggested_adjustments"])
+        if isinstance(adj.get("add_negative_tags"), str):
+            adj["add_negative_tags"] = [
+                t.strip() for t in adj["add_negative_tags"].split(",") if t.strip()
+            ]
+        data["suggested_adjustments"] = adj
+
+    return data
+
+
+def build_system_prompt(
+    preset: PresetConfig,
+    pass_score: float,
+    has_reference: bool = False,
+    min_reference_similarity: float = 7.0,
+) -> str:
     """Build strict JSON visual inspection instructions for the VLM."""
     dims = ", ".join(preset.focus_dimensions)
+    ref_block = ""
+    if has_reference:
+        ref_block = (
+            "\nReference consistency check IS ENABLED:\n"
+            "- Image #1 is the REFERENCE image (target character/style/outfit).\n"
+            "- Image #2 is the GENERATED candidate image to evaluate.\n"
+            f"- Score 'reference_similarity' from 0.0 to 10.0 (threshold >= {min_reference_similarity:.1f}).\n"
+            "- Report character/style drift as a defect with category 'consistency'.\n"
+        )
+
     return (
         "You are a strict, objective visual quality inspector for AI-generated images.\n"
         f"Inspection preset: {preset.description}\n"
         f"Focus dimensions (score each 0.0 to 10.0): {dims}\n"
         f"Passing threshold: overall_score >= {pass_score:.1f} AND no unresolved high-severity defects.\n"
-        f"Additional criteria: {preset.extra_instructions.strip()}\n\n"
+        f"Additional criteria: {preset.extra_instructions.strip()}\n"
+        f"{ref_block}\n"
         "Respond ONLY with a single valid JSON object matching this exact schema:\n"
         "{\n"
         '  "passed": boolean,\n'
         '  "overall_score": number (0.0 to 10.0),\n'
+        '  "reference_similarity": number (0.0 to 10.0) or null if no reference image,\n'
         '  "dimension_scores": { "<dimension>": number },\n'
         '  "defects": [\n'
-        '    {"category": "hands|anatomy|face|composition|artifacts|prompt|other", '
+        '    {"category": "hands|anatomy|face|composition|artifacts|consistency|prompt|other", '
         '"severity": "low|medium|high", "description": "concise description"}\n'
         "  ],\n"
         '  "summary": "concise overall assessment in Chinese",\n'
@@ -110,6 +192,7 @@ def build_system_prompt(preset: PresetConfig, pass_score: float) -> str:
         '    "change_seed": boolean,\n'
         '    "cfg_delta": number (e.g. -1.0 to +1.0, 0 if no change),\n'
         '    "steps_delta": integer (e.g. -5 to +8, 0 if no change),\n'
+        '    "lora_delta": number (e.g. -0.2 to +0.2, 0 if no change or no LoRA),\n'
         '    "add_negative_tags": ["short English booru/SD negative tags to suppress observed defects"],\n'
         '    "reason": "concise rationale in Chinese"\n'
         "  }\n"
@@ -118,14 +201,23 @@ def build_system_prompt(preset: PresetConfig, pass_score: float) -> str:
     )
 
 
-def build_user_text(params: GenerationParams | None) -> str:
+def build_user_text(
+    params: GenerationParams | None,
+    has_reference: bool = False,
+) -> str:
+    prefix = (
+        "Image #1 is the reference image. Image #2 is the generated candidate image.\n"
+        if has_reference
+        else ""
+    )
     if params is None:
-        return "Inspect this image and return the structured JSON quality report."
+        return f"{prefix}Inspect the generated image and return ONLY the structured JSON quality report."
+    lora_str = f", LoRA strength: {params.lora_strength}" if params.lora_strength is not None else ""
     return (
-        "Inspect this generated image against the generation parameters below and return ONLY the JSON report.\n"
+        f"{prefix}Inspect the generated image against the generation parameters below and return ONLY the JSON report.\n"
         f"- Positive prompt: {params.positive_prompt}\n"
         f"- Negative prompt: {params.negative_prompt}\n"
-        f"- Seed: {params.seed}, CFG: {params.cfg}, Steps: {params.steps}"
+        f"- Seed: {params.seed}, CFG: {params.cfg}, Steps: {params.steps}{lora_str}"
     )
 
 
@@ -164,7 +256,6 @@ class VLMInspector:
     def _call_chat_completions(self, payload: dict[str, Any]) -> dict[str, Any]:
         resp = self._http.post("/chat/completions", headers=self._headers(), json=payload)
         if resp.status_code == 400 and "response_format" in payload:
-            # Some OpenAI-compatible gateways reject response_format; retry without it.
             logger.warning("VLM endpoint rejected response_format=json_object; retrying without it.")
             fallback_payload = dict(payload)
             fallback_payload.pop("response_format", None)
@@ -188,33 +279,52 @@ class VLMInspector:
         preset: PresetConfig,
         pass_score: float = 8.0,
         params: GenerationParams | None = None,
+        reference_image_path: Path | None = None,
+        min_reference_similarity: float = 7.0,
     ) -> InspectionResult:
-        """Compress image, invoke VLM, and parse structured InspectionResult."""
+        """Compress image(s), invoke cloud VLM, and parse structured InspectionResult."""
         if not self.config.api_key:
             raise VLMInspectionError(
                 "VLM api_key is empty. Set PIXLOOP_VLM_API_KEY or configure vlm.api_key in config.yaml."
             )
 
-        data_url, encoded_size = encode_image_to_data_url(
+        has_ref = reference_image_path is not None
+        user_content: list[dict[str, Any]] = [
+            {"type": "text", "text": build_user_text(params, has_reference=has_ref)}
+        ]
+
+        if reference_image_path is not None:
+            ref_url, ref_size = encode_image_to_data_url(
+                image_path=reference_image_path,
+                max_size=self.config.max_image_size,
+                jpeg_quality=self.config.jpeg_quality,
+            )
+            logger.debug("Encoded reference %s to JPEG %dx%d", reference_image_path.name, *ref_size)
+            user_content.append({"type": "image_url", "image_url": {"url": ref_url}})
+
+        cand_url, cand_size = encode_image_to_data_url(
             image_path=image_path,
             max_size=self.config.max_image_size,
             jpeg_quality=self.config.jpeg_quality,
         )
-        logger.debug("Encoded %s to JPEG %dx%d for VLM", image_path.name, *encoded_size)
+        logger.debug("Encoded candidate %s to JPEG %dx%d", image_path.name, *cand_size)
+        user_content.append({"type": "image_url", "image_url": {"url": cand_url}})
 
         payload: dict[str, Any] = {
             "model": self.config.model,
             "temperature": self.config.temperature,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": build_system_prompt(preset, pass_score)},
                 {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": build_user_text(params)},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
+                    "role": "system",
+                    "content": build_system_prompt(
+                        preset=preset,
+                        pass_score=pass_score,
+                        has_reference=has_ref,
+                        min_reference_similarity=min_reference_similarity,
+                    ),
                 },
+                {"role": "user", "content": user_content},
             ],
         }
 
@@ -233,12 +343,11 @@ class VLMInspector:
             ) from exc
 
         if isinstance(content, list):
-            # Some OpenAI-compatible models return structured content parts
             content = "".join(
                 part.get("text", "") for part in content if isinstance(part, dict)
             )
 
-        parsed = extract_json_object(str(content))
+        parsed = _coerce_raw_payload(extract_json_object(str(content)))
         try:
             result = InspectionResult.model_validate(parsed)
         except Exception as exc:
@@ -246,8 +355,11 @@ class VLMInspector:
                 f"VLM JSON did not match InspectionResult schema: {exc}"
             ) from exc
 
-        # Enforce deterministic pass gate: score must meet threshold and have no high-severity defects
+        # Deterministic pass gate: score threshold + no high-severity defects + reference similarity threshold
         has_high_defect = any(d.severity == "high" for d in result.defects)
-        result.passed = bool(result.overall_score >= pass_score and not has_high_defect)
+        ref_ok = True
+        if has_ref and result.reference_similarity is not None:
+            ref_ok = result.reference_similarity >= min_reference_similarity
+        result.passed = bool(result.overall_score >= pass_score and not has_high_defect and ref_ok)
         result.raw_response = str(content)
         return result

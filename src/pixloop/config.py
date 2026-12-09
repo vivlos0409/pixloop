@@ -55,12 +55,24 @@ class NodeMapConfig(BaseModel):
     positive: str | None = None
     negative: str | None = None
     latent: str | None = None
+    lora: str | None = None
+    load_image: str | None = None
     save: str | None = None
 
 
 class WorkflowConfig(BaseModel):
-    path: str = "workflows/workflow_api.json"
+    draft_path: str = "workflows/draft_workflow.json"
+    path: str | None = None  # Backward compatibility alias for v0.1 configs
+    upscale_path: str | None = "workflows/upscale_workflow.json"
+    upscale_enabled: bool = False
+    upscale_on_best_if_not_passed: bool = False
+    inspect_upscaled: bool = True
     node_map: NodeMapConfig = Field(default_factory=NodeMapConfig)
+    upscale_node_map: NodeMapConfig = Field(default_factory=NodeMapConfig)
+
+    @property
+    def effective_draft_path(self) -> str:
+        return self.path or self.draft_path
 
 
 class FloatBound(BaseModel):
@@ -90,15 +102,26 @@ class IntBound(BaseModel):
 class BoundsConfig(BaseModel):
     cfg: FloatBound = Field(default_factory=FloatBound)
     steps: IntBound = Field(default_factory=IntBound)
+    lora_strength: FloatBound = Field(
+        default_factory=lambda: FloatBound(min=0.3, max=1.4, max_step_delta=0.2)
+    )
     max_negative_additions: int = Field(default=12, ge=0, le=50)
 
 
 class LoopConfig(BaseModel):
     max_rounds: int = Field(default=4, ge=1, le=20)
     pass_score: float = Field(default=8.0, ge=0.0, le=10.0)
+    min_reference_similarity: float = Field(default=7.0, ge=0.0, le=10.0)
     preset: str = "anime_character"
+    reference_image: str | None = None
     output_dir: str = "outputs"
     embed_images_in_report: bool = False
+
+
+class BatchConfig(BaseModel):
+    default_count: int = Field(default=6, ge=1, le=100)
+    default_top_k: int = Field(default=2, ge=1, le=50)
+    upscale_top_k: bool = False
 
 
 class PresetConfig(BaseModel):
@@ -115,6 +138,7 @@ class PixloopConfig(BaseModel):
     workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     bounds: BoundsConfig = Field(default_factory=BoundsConfig)
     loop: LoopConfig = Field(default_factory=LoopConfig)
+    batch: BatchConfig = Field(default_factory=BatchConfig)
     presets: dict[str, PresetConfig] = Field(default_factory=dict)
 
     def get_preset(self, name: str | None = None) -> PresetConfig:

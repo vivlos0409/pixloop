@@ -1,4 +1,4 @@
-"""Core Pydantic data models for pixloop."""
+"""Core Pydantic data models for pixloop (v0.2.0)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ class LoopState(str, Enum):
     GENERATING = "generating"
     INSPECTING = "inspecting"
     ADJUSTING = "adjusting"
+    UPSCALING = "upscaling"
     PASSED = "passed"
     MAX_ROUNDS_REACHED = "max_rounds_reached"
     FAILED = "failed"
@@ -30,6 +31,8 @@ class GenerationParams(BaseModel):
     steps: int = Field(..., ge=1)
     positive_prompt: str = ""
     negative_prompt: str = ""
+    lora_strength: float | None = None
+    denoise: float | None = None
     width: int | None = None
     height: int | None = None
 
@@ -37,7 +40,7 @@ class GenerationParams(BaseModel):
 class DefectItem(BaseModel):
     """Single visual defect identified by the VLM."""
 
-    category: str = Field(..., description="Defect category, e.g. hands, anatomy, face, artifacts")
+    category: str = Field(..., description="Defect category, e.g. hands, anatomy, face, consistency")
     severity: Literal["low", "medium", "high"] = "medium"
     description: str = ""
 
@@ -48,6 +51,7 @@ class SuggestedAdjustments(BaseModel):
     change_seed: bool = True
     cfg_delta: float = 0.0
     steps_delta: int = 0
+    lora_delta: float = 0.0
     add_negative_tags: list[str] = Field(default_factory=list)
     reason: str = ""
 
@@ -57,6 +61,7 @@ class InspectionResult(BaseModel):
 
     passed: bool
     overall_score: float = Field(..., ge=0.0, le=10.0)
+    reference_similarity: float | None = Field(default=None, ge=0.0, le=10.0)
     dimension_scores: dict[str, float] = Field(default_factory=dict)
     defects: list[DefectItem] = Field(default_factory=list)
     summary: str = ""
@@ -78,10 +83,11 @@ class RoundRecord(BaseModel):
     """Complete record of one generation + inspection iteration."""
 
     round_index: int
+    stage: Literal["draft", "upscale"] = "draft"
     image_path: Path
     prompt_id: str
     params: GenerationParams
-    inspection: InspectionResult
+    inspection: InspectionResult | None = None
     generation_seconds: float = 0.0
     inspection_seconds: float = 0.0
     adjustment_to_next: AdjustmentDecision | None = None
@@ -89,19 +95,28 @@ class RoundRecord(BaseModel):
 
 
 class LoopSummary(BaseModel):
-    """Final outcome of a complete pixloop run."""
+    """Final and resumable persisted state of a pixloop refinement run."""
 
     run_id: str
     final_state: LoopState
     workflow_path: Path
+    upscale_workflow_path: Path | None = None
+    upscale_enabled: bool = False
+    reference_image: Path | None = None
     output_dir: Path
     report_path: Path | None = None
     vlm_model: str
     preset: str
     pass_score: float
+    min_reference_similarity: float = 7.0
     max_rounds: int
     rounds: list[RoundRecord] = Field(default_factory=list)
+    upscaled_round: RoundRecord | None = None
     best_round_index: int | None = None
+    # Resumable state fields
+    next_params: GenerationParams | None = None
+    used_seeds: list[int] = Field(default_factory=list)
+    added_negative_count: int = 0
     started_at: datetime = Field(default_factory=datetime.now)
     finished_at: datetime | None = None
     error_message: str | None = None
@@ -114,3 +129,42 @@ class LoopSummary(BaseModel):
             if record.round_index == self.best_round_index:
                 return record
         return None
+
+
+class BatchCandidate(BaseModel):
+    """Single candidate image generated and scored during a batch draw."""
+
+    candidate_index: int
+    image_path: Path
+    prompt_id: str
+    params: GenerationParams
+    inspection: InspectionResult
+    generation_seconds: float = 0.0
+    inspection_seconds: float = 0.0
+    rank: int | None = None
+    selected_top_k: bool = False
+    top_k_copy_path: Path | None = None
+    upscaled_image_path: Path | None = None
+    upscaled_inspection: InspectionResult | None = None
+    error_message: str | None = None
+
+
+class BatchSummary(BaseModel):
+    """Complete result of a batch draw + Top-K selection run."""
+
+    batch_id: str
+    workflow_path: Path
+    upscale_workflow_path: Path | None = None
+    reference_image: Path | None = None
+    output_dir: Path
+    top_k_dir: Path
+    report_path: Path | None = None
+    vlm_model: str
+    preset: str
+    pass_score: float
+    total_requested: int
+    top_k: int
+    candidates: list[BatchCandidate] = Field(default_factory=list)
+    failed_count: int = 0
+    started_at: datetime = Field(default_factory=datetime.now)
+    finished_at: datetime | None = None

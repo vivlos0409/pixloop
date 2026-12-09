@@ -1,5 +1,5 @@
-# pixloop MVP v0.1 配置文件
-# 支持使用 ${ENV_VAR} 引用环境变量，避免在配置文件中明文存放 API Key。
+# pixloop 完整进阶版配置 (v0.2.0)
+# 支持 ${ENV_VAR} 与 ${ENV_VAR:-default} 环境变量展开，避免在配置中明文存放密钥。
 
 comfyui:
   base_url: "http://127.0.0.1:8188"
@@ -7,7 +7,7 @@ comfyui:
   poll_interval_seconds: 1.5
 
 vlm:
-  # OpenAI 兼容接口地址（可切换 OpenAI / Gemini OpenAI 兼容端 / DeepSeek / 本地或中转反代）
+  # OpenAI 兼容接口地址（可切换 OpenAI / Gemini OpenAI 兼容端 / Claude 网关 / DeepSeek / 自建反代）
   base_url: "https://api.openai.com/v1"
   api_key: "${PIXLOOP_VLM_API_KEY}"
   model: "gpt-4o-mini"
@@ -17,13 +17,34 @@ vlm:
   jpeg_quality: 85
 
 workflow:
-  path: "workflows/workflow_api.json"
-  # 可选：手动指定节点 ID。留空时由 workflow_patcher 自动从 KSampler 向上游追踪识别。
+  # 阶段一：低清快速抽卡工作流（API Format）
+  draft_path: "workflows/draft_workflow.json"
+  # 阶段二：达标后的高清放大/细节修复工作流（API Format，可选）
+  upscale_path: "workflows/upscale_workflow.json"
+  upscale_enabled: false
+  # 阶段一未达标但跑满轮次时，是否仍对最高分轮次执行阶段二放大
+  upscale_on_best_if_not_passed: false
+  # 阶段二完成后是否再次调用 VLM 终检
+  inspect_upscaled: true
+
+  # 可选：手动指定阶段一节点 ID。留空时由 workflow_patcher 自动探测。
   node_map:
     sampler: null
     positive: null
     negative: null
     latent: null
+    lora: null
+    load_image: null
+    save: null
+
+  # 可选：手动指定阶段二节点 ID。留空时自动探测。
+  upscale_node_map:
+    sampler: null
+    positive: null
+    negative: null
+    latent: null
+    lora: null
+    load_image: null
     save: null
 
 bounds:
@@ -35,18 +56,29 @@ bounds:
     min: 15
     max: 50
     max_step_delta: 8
+  lora_strength:
+    min: 0.3
+    max: 1.4
+    max_step_delta: 0.2
   max_negative_additions: 12
 
 loop:
   max_rounds: 4
   pass_score: 8.0
+  min_reference_similarity: 7.0
   preset: "anime_character"
+  reference_image: null
   output_dir: "outputs"
   embed_images_in_report: false
 
+batch:
+  default_count: 6
+  default_top_k: 2
+  upscale_top_k: false
+
 presets:
   anime_character:
-    description: "二次元角色插画质检（重点关注手部、人体解剖、脸部五官、画面伪影与提示词一致性）"
+    description: "二次元角色插画质检（手部、人体解剖、脸部五官、画风一致性、伪影与提示词匹配）"
     focus_dimensions:
       - anatomy
       - hands
@@ -56,6 +88,7 @@ presets:
     extra_instructions: >
       重点检查手指数量与关节结构（多指、融合、爪状变形）、肢体比例、眼神与五官崩坏、
       背景伪影或文字乱码。若存在明显手部或解剖严重缺陷，overall_score 不得高于 6.5。
+      若画面过拟合或细节糊成团，可建议微调 lora_delta（例如 -0.1 或 -0.15）。
 
   general:
     description: "通用图像质量检测（构图、清晰度、伪影、提示词匹配度）"

@@ -9,7 +9,7 @@
         0
       ],
       "model": [
-        "4",
+        "10",
         0
       ],
       "negative": [
@@ -23,10 +23,10 @@
       "sampler_name": "euler",
       "scheduler": "normal",
       "seed": 424242,
-      "steps": 30
+      "steps": 28
     },
     "_meta": {
-      "title": "KSampler"
+      "title": "KSampler (Draft)"
     }
   },
   "4": {
@@ -43,17 +43,17 @@
     "inputs": {
       "batch_size": 1,
       "height": 1024,
-      "width": 1024
+      "width": 768
     },
     "_meta": {
-      "title": "Empty Latent Image"
+      "title": "Empty Latent Image (Draft)"
     }
   },
   "6": {
     "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": [
-        "4",
+        "10",
         1
       ],
       "text": "masterpiece, best quality, 1girl, solo, silver hair, school uniform, classroom sunlight, detailed eyes"
@@ -66,7 +66,7 @@
     "class_type": "CLIPTextEncode",
     "inputs": {
       "clip": [
-        "4",
+        "10",
         1
       ],
       "text": "lowres, bad anatomy, bad hands, extra fingers, missing fingers, worst quality, low quality, blurry"
@@ -94,7 +94,7 @@
   "9": {
     "class_type": "SaveImage",
     "inputs": {
-      "filename_prefix": "pixloop",
+      "filename_prefix": "pixloop_draft",
       "images": [
         "8",
         0
@@ -102,6 +102,25 @@
     },
     "_meta": {
       "title": "Save Image"
+    }
+  },
+  "10": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "clip": [
+        "4",
+        1
+      ],
+      "lora_name": "REPLACE_WITH_YOUR_STYLE_LORA.safetensors",
+      "model": [
+        "4",
+        0
+      ],
+      "strength_clip": 0.9,
+      "strength_model": 0.9
+    },
+    "_meta": {
+      "title": "Load Style LoRA"
     }
   }
 }

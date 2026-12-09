@@ -1,4 +1,4 @@
-"""Dynamic parser and patcher for ComfyUI API-format workflow JSON."""
+"""Dynamic parser and patcher for ComfyUI API-format workflow JSON (draft + upscale + LoRA)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,17 @@ LATENT_CLASS_TYPES = (
     "EmptySD3LatentImage",
 )
 
+LORA_CLASS_TYPES = (
+    "LoraLoader",
+    "LoraLoaderModelOnly",
+    "LoraLoaderStack",
+)
+
+LOAD_IMAGE_CLASS_TYPES = (
+    "LoadImage",
+    "LoadImageMask",
+)
+
 SAVE_CLASS_TYPES = (
     "SaveImage",
     "PreviewImage",
@@ -45,6 +56,8 @@ class ResolvedNodeMap:
     positive_id: str | None = None
     negative_id: str | None = None
     latent_id: str | None = None
+    lora_id: str | None = None
+    load_image_id: str | None = None
     save_id: str | None = None
 
 
@@ -60,7 +73,6 @@ def load_workflow(workflow_path: str | Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not data:
         raise WorkflowPatchError("Workflow JSON must be a non-empty object keyed by node IDs.")
-    # Guard against UI-format workflow JSON instead of API-format
     if "nodes" in data and isinstance(data["nodes"], list) and "links" in data:
         raise WorkflowPatchError(
             "Detected ComfyUI UI-format workflow JSON. Please export in API format "
@@ -113,12 +125,44 @@ def _trace_upstream_text_node(workflow: dict[str, Any], start_link: Any) -> str 
         if "text" in inputs and isinstance(inputs["text"], str):
             return node_id
 
-        # Continue upstream through conditioning/prompt links
         for key, val in inputs.items():
             if key in ("clip", "model", "vae"):
                 continue
             if _is_node_link(val):
                 queue.append(val[0])
+
+    return None
+
+
+def _trace_upstream_by_class(
+    workflow: dict[str, Any],
+    start_link: Any,
+    class_types: tuple[str, ...],
+) -> str | None:
+    """BFS upstream along model/image links to find the nearest matching node class."""
+    if not _is_node_link(start_link):
+        return None
+
+    queue: deque[str] = deque([start_link[0]])
+    visited: set[str] = set()
+
+    while queue:
+        node_id = queue.popleft()
+        if node_id in visited or node_id not in workflow:
+            continue
+        visited.add(node_id)
+
+        node = workflow[node_id]
+        if not isinstance(node, dict):
+            continue
+        if node.get("class_type") in class_types:
+            return node_id
+
+        inputs = node.get("inputs", {})
+        if isinstance(inputs, dict):
+            for val in inputs.values():
+                if _is_node_link(val):
+                    queue.append(val[0])
 
     return None
 
@@ -168,12 +212,21 @@ def resolve_nodes(
         if latent_id is None:
             latent_id = _find_first_by_class(workflow, LATENT_CLASS_TYPES)
 
+    lora_id = explicit.lora
+    if lora_id is None:
+        lora_id = _trace_upstream_by_class(
+            workflow, sampler_inputs.get("model"), LORA_CLASS_TYPES
+        ) or _find_first_by_class(workflow, LORA_CLASS_TYPES)
+
+    load_image_id = explicit.load_image or _find_first_by_class(workflow, LOAD_IMAGE_CLASS_TYPES)
     save_id = explicit.save or _find_first_by_class(workflow, SAVE_CLASS_TYPES)
 
     for label, nid in (
         ("positive", positive_id),
         ("negative", negative_id),
         ("latent", latent_id),
+        ("lora", lora_id),
+        ("load_image", load_image_id),
         ("save", save_id),
     ):
         if nid is not None and nid not in workflow:
@@ -185,6 +238,8 @@ def resolve_nodes(
         positive_id=positive_id,
         negative_id=negative_id,
         latent_id=latent_id,
+        lora_id=lora_id,
+        load_image_id=load_image_id,
         save_id=save_id,
     )
 
@@ -200,11 +255,13 @@ def extract_params(
     if _is_node_link(seed_val):
         raise WorkflowPatchError(
             f"Sampler '{node_map.sampler_id}' field '{node_map.seed_key}' is linked to another node; "
-            "direct numeric value is required in MVP v0.1."
+            "direct numeric value is required."
         )
 
     cfg_val = float(sampler_inputs.get("cfg", 7.0))
     steps_val = int(sampler_inputs.get("steps", 25))
+    denoise_raw = sampler_inputs.get("denoise")
+    denoise_val = float(denoise_raw) if isinstance(denoise_raw, (int, float)) else None
 
     positive_text = ""
     if node_map.positive_id is not None:
@@ -213,6 +270,12 @@ def extract_params(
     negative_text = ""
     if node_map.negative_id is not None:
         negative_text = str(workflow[node_map.negative_id]["inputs"].get("text", ""))
+
+    lora_strength: float | None = None
+    if node_map.lora_id is not None:
+        lora_inputs = workflow[node_map.lora_id].get("inputs", {})
+        if isinstance(lora_inputs.get("strength_model"), (int, float)):
+            lora_strength = float(lora_inputs["strength_model"])
 
     width: int | None = None
     height: int | None = None
@@ -229,6 +292,8 @@ def extract_params(
         steps=steps_val,
         positive_prompt=positive_text,
         negative_prompt=negative_text,
+        lora_strength=lora_strength,
+        denoise=denoise_val,
         width=width,
         height=height,
     )
@@ -239,6 +304,7 @@ def patch_workflow(
     node_map: ResolvedNodeMap,
     params: GenerationParams,
     filename_prefix: str | None = None,
+    input_image_name: str | None = None,
 ) -> dict[str, Any]:
     """Return a deep-copied workflow patched with the specified parameters."""
     patched = copy.deepcopy(workflow)
@@ -247,6 +313,8 @@ def patch_workflow(
     sampler_inputs[node_map.seed_key] = int(params.seed)
     sampler_inputs["cfg"] = round(float(params.cfg), 2)
     sampler_inputs["steps"] = int(params.steps)
+    if params.denoise is not None and "denoise" in sampler_inputs:
+        sampler_inputs["denoise"] = round(float(params.denoise), 3)
 
     if node_map.positive_id is not None:
         patched[node_map.positive_id]["inputs"]["text"] = params.positive_prompt
@@ -254,12 +322,27 @@ def patch_workflow(
     if node_map.negative_id is not None:
         patched[node_map.negative_id]["inputs"]["text"] = params.negative_prompt
 
+    if node_map.lora_id is not None and params.lora_strength is not None:
+        lora_inputs = patched[node_map.lora_id].get("inputs", {})
+        if "strength_model" in lora_inputs:
+            lora_inputs["strength_model"] = round(float(params.lora_strength), 3)
+        if "strength_clip" in lora_inputs:
+            lora_inputs["strength_clip"] = round(float(params.lora_strength), 3)
+
     if node_map.latent_id is not None:
-        latent_inputs = patched[node_map.latent_id]["inputs"]
+        latent_inputs = patched[node_map.latent_id].get("inputs", {})
         if params.width is not None and "width" in latent_inputs:
             latent_inputs["width"] = int(params.width)
         if params.height is not None and "height" in latent_inputs:
             latent_inputs["height"] = int(params.height)
+
+    if input_image_name is not None:
+        if node_map.load_image_id is None:
+            raise WorkflowPatchError(
+                "Upscale workflow requires a LoadImage node, but none was found. "
+                "Specify workflow.upscale_node_map.load_image in config.yaml."
+            )
+        patched[node_map.load_image_id]["inputs"]["image"] = input_image_name
 
     if filename_prefix is not None and node_map.save_id is not None:
         save_inputs = patched[node_map.save_id].get("inputs", {})

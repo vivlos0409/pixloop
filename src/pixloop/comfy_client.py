@@ -1,9 +1,10 @@
-"""ComfyUI HTTP + WebSocket client for prompt submission and image retrieval."""
+"""ComfyUI HTTP + WebSocket client for prompt submission, image upload, and download."""
 
 from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 import time
 import uuid
 from dataclasses import dataclass
@@ -82,6 +83,40 @@ class ComfyUIClient:
         except Exception as exc:
             raise ComfyUIError(f"Cannot reach ComfyUI at {self.base_url}: {exc}") from exc
 
+    def upload_image(
+        self,
+        image_path: Path,
+        subfolder: str = "",
+        image_type: str = "input",
+        overwrite: bool = True,
+    ) -> str:
+        """Upload a local image to ComfyUI /upload/image and return its LoadImage name."""
+        if not image_path.exists():
+            raise FileNotFoundError(f"Image to upload not found: {image_path}")
+
+        mime_type = mimetypes.guess_type(image_path.name)[0] or "image/png"
+        files = {"image": (image_path.name, image_path.read_bytes(), mime_type)}
+        data = {
+            "type": image_type,
+            "overwrite": "true" if overwrite else "false",
+        }
+        if subfolder:
+            data["subfolder"] = subfolder
+
+        try:
+            resp = self._http.post("/upload/image", files=files, data=data, timeout=60.0)
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            raise ComfyUIError(f"Failed to upload image '{image_path}' to ComfyUI: {exc}") from exc
+
+        name = payload.get("name")
+        if not name:
+            raise ComfyUIError(f"ComfyUI /upload/image response missing 'name': {payload}")
+
+        returned_sub = payload.get("subfolder") or ""
+        return f"{returned_sub}/{name}" if returned_sub else str(name)
+
     def queue_prompt(self, workflow: dict[str, Any]) -> str:
         """Submit an API-format workflow to /prompt and return prompt_id."""
         payload = {"prompt": workflow, "client_id": self.client_id}
@@ -125,7 +160,6 @@ class ComfyUIClient:
                         node_id=str(node_id),
                     )
                 )
-        # Prefer saved output images over temporary previews
         refs.sort(key=lambda r: 0 if r.image_type == "output" else 1)
         return refs
 
@@ -169,13 +203,12 @@ class ComfyUIClient:
         deadline: float,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bool:
-        """Listen on an open WebSocket until execution completes. Returns True if completed via WS."""
+        """Listen on an open WebSocket until execution completes."""
         ws.settimeout(2.0)
         while time.monotonic() < deadline:
             try:
                 raw_msg = ws.recv()
             except websocket.WebSocketTimeoutException:
-                # Periodically check history in case the completion event was missed
                 entry = self.get_history(prompt_id)
                 if entry and entry.get("outputs"):
                     return True
@@ -185,7 +218,6 @@ class ComfyUIClient:
                 return False
 
             if isinstance(raw_msg, bytes):
-                # Binary preview frame; ignore
                 continue
 
             try:

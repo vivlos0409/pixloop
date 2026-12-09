@@ -1,4 +1,4 @@
-"""Typer CLI entrypoint for pixloop."""
+"""Typer + Rich CLI entrypoint for pixloop (v0.2.0)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,18 @@ from typing import Optional
 
 import typer
 from PIL import Image
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
 
 from pixloop import __version__
+from pixloop.batch_runner import BatchRunner
 from pixloop.comfy_client import ComfyUIClient, ComfyUIError
-from pixloop.config import load_config
+from pixloop.config import PixloopConfig, load_config
 from pixloop.controller import RefinementController
-from pixloop.models import LoopState
+from pixloop.models import BatchCandidate, LoopState, LoopSummary, RoundRecord
 from pixloop.vlm_inspector import VLMInspectionError, VLMInspector
 from pixloop.workflow_patcher import (
     WorkflowPatchError,
@@ -24,185 +30,109 @@ from pixloop.workflow_patcher import (
     resolve_nodes,
 )
 
+console = Console()
 app = typer.Typer(
     name="pixloop",
-    help="Local ComfyUI image generation + VLM automated visual inspection and refinement loop.",
+    help="Local ComfyUI generation + cloud VLM inspection, two-stage upscale, resume & batch Top-K CLI.",
     no_args_is_help=True,
 )
-
-DEFAULT_CONFIG_TEMPLATE = """\
-# pixloop MVP v0.1 configuration
-# Use ${ENV_VAR} to reference environment variables instead of storing secrets in plain text.
-
-comfyui:
-  base_url: "http://127.0.0.1:8188"
-  timeout_seconds: 300
-  poll_interval_seconds: 1.5
-
-vlm:
-  base_url: "https://api.openai.com/v1"
-  api_key: "${PIXLOOP_VLM_API_KEY}"
-  model: "gpt-4o-mini"
-  timeout_seconds: 90
-  temperature: 0.1
-  max_image_size: 1024
-  jpeg_quality: 85
-
-workflow:
-  path: "workflows/workflow_api.json"
-  node_map:
-    sampler: null
-    positive: null
-    negative: null
-    latent: null
-    save: null
-
-bounds:
-  cfg:
-    min: 2.0
-    max: 10.0
-    max_step_delta: 1.5
-  steps:
-    min: 15
-    max: 50
-    max_step_delta: 8
-  max_negative_additions: 12
-
-loop:
-  max_rounds: 4
-  pass_score: 8.0
-  preset: "anime_character"
-  output_dir: "outputs"
-  embed_images_in_report: false
-
-presets:
-  anime_character:
-    description: "二次元角色插画质检（手部、解剖、脸部五官、伪影、提示词一致性）"
-    focus_dimensions:
-      - anatomy
-      - hands
-      - face
-      - prompt_adherence
-      - aesthetics
-    extra_instructions: >
-      重点检查手指数量与关节结构、肢体比例、眼神与五官崩坏、背景伪影。
-      若存在明显手部或解剖严重缺陷，overall_score 不得高于 6.5。
-
-  general:
-    description: "通用图像质量检测（构图、清晰度、伪影、提示词匹配度）"
-    focus_dimensions:
-      - prompt_adherence
-      - composition
-      - clarity
-      - artifacts
-      - aesthetics
-    extra_instructions: >
-      综合评估画面是否准确符合提示词描述、是否存在畸变/模糊/多余物体/构图割裂等问题。
-"""
-
-DEFAULT_WORKFLOW_TEMPLATE = {
-    "3": {
-        "class_type": "KSampler",
-        "inputs": {
-            "cfg": 5.0,
-            "denoise": 1.0,
-            "latent_image": ["5", 0],
-            "model": ["4", 0],
-            "negative": ["7", 0],
-            "positive": ["6", 0],
-            "sampler_name": "euler",
-            "scheduler": "normal",
-            "seed": 424242,
-            "steps": 30,
-        },
-        "_meta": {"title": "KSampler"},
-    },
-    "4": {
-        "class_type": "CheckpointLoaderSimple",
-        "inputs": {"ckpt_name": "REPLACE_WITH_YOUR_CHECKPOINT.safetensors"},
-        "_meta": {"title": "Load Checkpoint"},
-    },
-    "5": {
-        "class_type": "EmptyLatentImage",
-        "inputs": {"batch_size": 1, "height": 1024, "width": 1024},
-        "_meta": {"title": "Empty Latent Image"},
-    },
-    "6": {
-        "class_type": "CLIPTextEncode",
-        "inputs": {
-            "clip": ["4", 1],
-            "text": "masterpiece, best quality, 1girl, solo, silver hair, school uniform, classroom sunlight",
-        },
-        "_meta": {"title": "CLIP Text Encode (Positive)"},
-    },
-    "7": {
-        "class_type": "CLIPTextEncode",
-        "inputs": {
-            "clip": ["4", 1],
-            "text": "lowres, bad anatomy, bad hands, extra fingers, missing fingers, worst quality, low quality",
-        },
-        "_meta": {"title": "CLIP Text Encode (Negative)"},
-    },
-    "8": {
-        "class_type": "VAEDecode",
-        "inputs": {"samples": ["3", 0], "vae": ["4", 2]},
-        "_meta": {"title": "VAE Decode"},
-    },
-    "9": {
-        "class_type": "SaveImage",
-        "inputs": {"filename_prefix": "pixloop", "images": ["8", 0]},
-        "_meta": {"title": "Save Image"},
-    },
-}
 
 
 def _configure_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+        format="%(message)s",
+        datefmt="[%X]",
+        handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False)],
+        force=True,
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+def _print_run_summary(summary: LoopSummary) -> None:
+    table = Table(title=f"pixloop Summary · {summary.run_id}", show_header=True)
+    table.add_column("Round", style="cyan", justify="center")
+    table.add_column("Stage", justify="center")
+    table.add_column("Seed", justify="right")
+    table.add_column("CFG / Steps / LoRA", justify="center")
+    table.add_column("Score", justify="right")
+    table.add_column("Ref Sim", justify="right")
+    table.add_column("Result", justify="center")
+
+    all_records = list(summary.rounds)
+    if summary.upscaled_round is not None:
+        all_records.append(summary.upscaled_round)
+
+    for rec in all_records:
+        lora_s = f"{rec.params.lora_strength}" if rec.params.lora_strength is not None else "-"
+        score_s = f"{rec.inspection.overall_score:.1f}/10" if rec.inspection else "-"
+        ref_s = (
+            f"{rec.inspection.reference_similarity:.1f}/10"
+            if (rec.inspection and rec.inspection.reference_similarity is not None)
+            else "-"
+        )
+        if rec.inspection is None:
+            res_s = "[yellow]SKIP[/yellow]"
+        elif rec.inspection.passed:
+            res_s = "[green]PASS[/green]"
+        else:
+            res_s = "[red]RETRY[/red]"
+        r_label = f"#{rec.round_index}" + (" *" if rec.stage == "draft" and rec.round_index == summary.best_round_index else "")
+        table.add_row(
+            r_label,
+            rec.stage.upper(),
+            str(rec.params.seed),
+            f"{rec.params.cfg} / {rec.params.steps} / {lora_s}",
+            score_s,
+            ref_s,
+            res_s,
+        )
+
+    console.print(table)
+    info_lines = [
+        f"Final State : [bold]{summary.final_state.value}[/bold]",
+        f"Output Dir  : {summary.output_dir}",
+    ]
+    if summary.best_round is not None:
+        info_lines.append(f"Best Draft  : {summary.best_round.image_path}")
+    if summary.upscaled_round is not None:
+        info_lines.append(f"Upscaled    : {summary.upscaled_round.image_path}")
+    if summary.report_path is not None:
+        info_lines.append(f"HTML Report : {summary.report_path}")
+    if summary.error_message:
+        info_lines.append(f"[red]Error       : {summary.error_message}[/red]")
+    console.print(Panel("\n".join(info_lines), title="Result", expand=False))
+
+
+def _load_optional_upscale(
+    cfg: PixloopConfig,
+    upscale_flag: bool | None,
+    upscale_workflow_override: Path | None,
+) -> tuple[dict | None, object | None, Path | None]:
+    enabled = cfg.workflow.upscale_enabled if upscale_flag is None else upscale_flag
+    if not enabled:
+        return None, None, None
+    up_path = upscale_workflow_override or (
+        Path(cfg.workflow.upscale_path) if cfg.workflow.upscale_path else None
+    )
+    if up_path is None:
+        raise WorkflowPatchError("Upscale is enabled but no upscale_workflow path was provided.")
+    up_wf = load_workflow(up_path)
+    up_map = resolve_nodes(up_wf, explicit_map=cfg.workflow.upscale_node_map)
+    return up_wf, up_map, up_path
+
+
 @app.command()
 def version() -> None:
     """Print pixloop version."""
-    typer.echo(f"pixloop {__version__}")
-
-
-@app.command()
-def init(
-    target_dir: Path = typer.Option(Path("."), "--dir", "-d", help="Directory to initialize."),
-    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing files."),
-) -> None:
-    """Generate starter config.yaml and placeholder workflows/workflow_api.json."""
-    target_dir.mkdir(parents=True, exist_ok=True)
-    config_file = target_dir / "config.yaml"
-    workflow_file = target_dir / "workflows" / "workflow_api.json"
-
-    if config_file.exists() and not force:
-        typer.echo(f"[skip] {config_file} already exists (use --force to overwrite).")
-    else:
-        config_file.write_text(DEFAULT_CONFIG_TEMPLATE, encoding="utf-8")
-        typer.echo(f"[ok] Created {config_file}")
-
-    if workflow_file.exists() and not force:
-        typer.echo(f"[skip] {workflow_file} already exists (use --force to overwrite).")
-    else:
-        workflow_file.parent.mkdir(parents=True, exist_ok=True)
-        workflow_file.write_text(
-            json.dumps(DEFAULT_WORKFLOW_TEMPLATE, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        typer.echo(f"[ok] Created {workflow_file}")
+    console.print(f"pixloop [bold cyan]{__version__}[/bold cyan]")
 
 
 @app.command("inspect-workflow")
 def inspect_workflow(
-    workflow_path: Optional[Path] = typer.Argument(None, help="Path to workflow_api.json."),
+    workflow_path: Optional[Path] = typer.Argument(None, help="Path to workflow JSON."),
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="Path to config.yaml."),
 ) -> None:
     """Inspect a ComfyUI API workflow and display resolved nodes and initial parameters."""
@@ -212,10 +142,10 @@ def inspect_workflow(
         cfg = load_config(config_path)
         explicit_map = cfg.workflow.node_map
         if resolved_wf_path is None:
-            resolved_wf_path = Path(cfg.workflow.path)
+            resolved_wf_path = Path(cfg.workflow.effective_draft_path)
 
     if resolved_wf_path is None:
-        typer.echo("Error: provide workflow_path or a valid config.yaml.", err=True)
+        console.print("[red]Error:[/red] provide workflow_path or a valid config.yaml.")
         raise typer.Exit(code=1)
 
     try:
@@ -223,23 +153,26 @@ def inspect_workflow(
         node_map = resolve_nodes(wf, explicit_map=explicit_map)
         params = extract_params(wf, node_map)
     except (FileNotFoundError, WorkflowPatchError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1)
 
-    typer.echo(f"Workflow: {resolved_wf_path}")
-    typer.echo(
-        f"Resolved nodes: sampler={node_map.sampler_id} ({node_map.seed_key}), "
+    console.print(f"[bold]Workflow:[/bold] {resolved_wf_path}")
+    console.print(
+        f"[bold]Resolved nodes:[/bold] sampler={node_map.sampler_id} ({node_map.seed_key}), "
         f"positive={node_map.positive_id}, negative={node_map.negative_id}, "
-        f"latent={node_map.latent_id}, save={node_map.save_id}"
+        f"latent={node_map.latent_id}, lora={node_map.lora_id}, "
+        f"load_image={node_map.load_image_id}, save={node_map.save_id}"
     )
-    typer.echo("Initial parameters:")
-    typer.echo(params.model_dump_json(indent=2))
+    console.print_json(params.model_dump_json(indent=2))
 
 
 @app.command("test-vlm")
 def test_vlm(
     image_path: Optional[Path] = typer.Argument(
-        None, help="Optional image file to inspect. If omitted, a temporary synthetic test image is used."
+        None, help="Optional candidate image. If omitted, a synthetic test image is used."
+    ),
+    reference: Optional[Path] = typer.Option(
+        None, "--reference", "-r", help="Optional reference image for consistency check."
     ),
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="Path to config.yaml."),
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="Inspection preset name."),
@@ -250,7 +183,7 @@ def test_vlm(
     try:
         cfg = load_config(config_path)
     except Exception as exc:
-        typer.echo(f"Failed to load config: {exc}", err=True)
+        console.print(f"[red]Failed to load config:[/red] {exc}")
         raise typer.Exit(code=1)
 
     preset_obj = cfg.get_preset(preset)
@@ -263,19 +196,22 @@ def test_vlm(
         temp_file = Path(tmp.name)
         Image.new("RGB", (512, 512), color=(40, 80, 140)).save(temp_file)
         target_image = temp_file
-        typer.echo(f"No image specified; using synthetic test image {temp_file}")
+        console.print(f"[yellow]No image specified; using synthetic test image {temp_file}[/yellow]")
 
     try:
-        with VLMInspector(cfg.vlm) as inspector:
-            result = inspector.inspect(
-                image_path=target_image,
-                preset=preset_obj,
-                pass_score=cfg.loop.pass_score,
-            )
-        typer.echo("VLM inspection succeeded:")
-        typer.echo(result.model_dump_json(indent=2))
+        with console.status("[cyan]Calling cloud VLM inspector...[/cyan]"):
+            with VLMInspector(cfg.vlm) as inspector:
+                result = inspector.inspect(
+                    image_path=target_image,
+                    preset=preset_obj,
+                    pass_score=cfg.loop.pass_score,
+                    reference_image_path=reference,
+                    min_reference_similarity=cfg.loop.min_reference_similarity,
+                )
+        console.print("[green]VLM inspection succeeded:[/green]")
+        console.print_json(result.model_dump_json(indent=2))
     except (FileNotFoundError, VLMInspectionError) as exc:
-        typer.echo(f"VLM test failed: {exc}", err=True)
+        console.print(f"[red]VLM test failed:[/red] {exc}")
         raise typer.Exit(code=1)
     finally:
         if temp_file is not None and temp_file.exists():
@@ -285,12 +221,24 @@ def test_vlm(
 @app.command()
 def run(
     config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="Path to config.yaml."),
-    workflow: Optional[Path] = typer.Option(None, "--workflow", "-w", help="Override workflow_api.json path."),
+    workflow: Optional[Path] = typer.Option(None, "--workflow", "-w", help="Override draft workflow path."),
+    upscale_workflow: Optional[Path] = typer.Option(
+        None, "--upscale-workflow", help="Override stage-2 upscale workflow path."
+    ),
+    upscale: Optional[bool] = typer.Option(
+        None, "--upscale/--no-upscale", help="Enable or disable stage-2 upscale."
+    ),
+    reference: Optional[Path] = typer.Option(
+        None, "--reference", "-r", help="Reference image path for character/style consistency check."
+    ),
     prompt: Optional[str] = typer.Option(None, "--prompt", help="Override positive prompt."),
     negative: Optional[str] = typer.Option(None, "--negative", help="Override negative prompt."),
     seed: Optional[int] = typer.Option(None, "--seed", help="Override initial seed."),
     cfg_scale: Optional[float] = typer.Option(None, "--cfg", help="Override initial CFG scale."),
     steps: Optional[int] = typer.Option(None, "--steps", help="Override initial sampling steps."),
+    lora_strength: Optional[float] = typer.Option(
+        None, "--lora-strength", help="Override initial LoRA strength."
+    ),
     max_rounds: Optional[int] = typer.Option(None, "--max-rounds", "-n", help="Override max loop rounds."),
     pass_score: Optional[float] = typer.Option(None, "--pass-score", help="Override passing score (0-10)."),
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="Override inspection preset."),
@@ -301,13 +249,13 @@ def run(
     skip_health_check: bool = typer.Option(False, "--skip-health-check", help="Skip /system_stats check."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
 ) -> None:
-    """Run the ComfyUI generation + VLM visual inspection refinement loop."""
+    """Run the ComfyUI generation + VLM inspection loop (with optional stage-2 upscale)."""
     _configure_logging(verbose)
 
     try:
         cfg = load_config(config_path)
     except Exception as exc:
-        typer.echo(f"Failed to load config: {exc}", err=True)
+        console.print(f"[red]Failed to load config:[/red] {exc}")
         raise typer.Exit(code=1)
 
     if max_rounds is not None:
@@ -321,13 +269,16 @@ def run(
     if embed_images is not None:
         cfg.loop.embed_images_in_report = embed_images
 
-    wf_path = workflow or Path(cfg.workflow.path)
+    ref_path = reference or (Path(cfg.loop.reference_image) if cfg.loop.reference_image else None)
+    wf_path = workflow or Path(cfg.workflow.effective_draft_path)
+
     try:
         wf_data = load_workflow(wf_path)
         node_map = resolve_nodes(wf_data, explicit_map=cfg.workflow.node_map)
         initial_params = extract_params(wf_data, node_map)
+        up_wf, up_map, up_path = _load_optional_upscale(cfg, upscale, upscale_workflow)
     except (FileNotFoundError, WorkflowPatchError) as exc:
-        typer.echo(f"Workflow error: {exc}", err=True)
+        console.print(f"[red]Workflow error:[/red] {exc}")
         raise typer.Exit(code=1)
 
     updates: dict[str, object] = {}
@@ -341,50 +292,200 @@ def run(
         updates["cfg"] = cfg_scale
     if steps is not None:
         updates["steps"] = steps
+    if lora_strength is not None:
+        updates["lora_strength"] = lora_strength
     if updates:
         initial_params = initial_params.model_copy(update=updates)
 
-    def _on_progress(step: int, total: int) -> None:
-        if step == total or step % 5 == 0:
-            typer.echo(f"  [ComfyUI] sampling {step}/{total}")
+    def _on_round_complete(rec: RoundRecord) -> None:
+        if rec.inspection is not None:
+            console.print(
+                f"  -> [{rec.stage.upper()} #{rec.round_index}] "
+                f"score=[bold]{rec.inspection.overall_score:.1f}[/bold] "
+                f"passed={rec.inspection.passed} image={rec.image_path.name}"
+            )
 
     with ComfyUIClient(cfg.comfyui) as comfy, VLMInspector(cfg.vlm) as inspector:
         if not skip_health_check:
             try:
                 comfy.check_health()
             except ComfyUIError as exc:
-                typer.echo(f"ComfyUI health check failed: {exc}", err=True)
+                console.print(f"[red]ComfyUI health check failed:[/red] {exc}")
                 raise typer.Exit(code=1)
 
-        controller = RefinementController(
-            config=cfg,
-            comfy_client=comfy,
-            vlm_inspector=inspector,
-        )
+        controller = RefinementController(config=cfg, comfy_client=comfy, vlm_inspector=inspector)
         summary = controller.run(
             workflow=wf_data,
             node_map=node_map,
             initial_params=initial_params,
             workflow_path=wf_path,
-            on_progress=_on_progress,
+            reference_image=ref_path,
+            upscale_workflow=up_wf,
+            upscale_node_map=up_map,
+            upscale_workflow_path=up_path,
+            on_round_complete=_on_round_complete,
         )
 
-    typer.echo("")
-    typer.echo(f"Run ID      : {summary.run_id}")
-    typer.echo(f"Final State : {summary.final_state.value}")
-    typer.echo(f"Rounds      : {len(summary.rounds)} / {summary.max_rounds}")
-    if summary.best_round is not None:
-        typer.echo(
-            f"Best Round  : #{summary.best_round.round_index} "
-            f"(score={summary.best_round.inspection.overall_score:.1f}/10, image={summary.best_round.image_path})"
-        )
-    if summary.report_path is not None:
-        typer.echo(f"HTML Report : {summary.report_path}")
-    if summary.error_message:
-        typer.echo(f"Error       : {summary.error_message}", err=True)
-
+    _print_run_summary(summary)
     if summary.final_state == LoopState.FAILED:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def resume(
+    run_dir: Path = typer.Argument(..., help="Existing run directory containing run_summary.json."),
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="Path to config.yaml."),
+    skip_health_check: bool = typer.Option(False, "--skip-health-check", help="Skip /system_stats check."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+) -> None:
+    """Resume an interrupted or failed pixloop run from persisted state."""
+    _configure_logging(verbose)
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Failed to load config:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    with ComfyUIClient(cfg.comfyui) as comfy, VLMInspector(cfg.vlm) as inspector:
+        if not skip_health_check:
+            try:
+                comfy.check_health()
+            except ComfyUIError as exc:
+                console.print(f"[red]ComfyUI health check failed:[/red] {exc}")
+                raise typer.Exit(code=1)
+
+        controller = RefinementController(config=cfg, comfy_client=comfy, vlm_inspector=inspector)
+        try:
+            summary = controller.resume(run_dir)
+        except Exception as exc:
+            console.print(f"[red]Resume failed:[/red] {exc}")
+            raise typer.Exit(code=1)
+
+    _print_run_summary(summary)
+    if summary.final_state == LoopState.FAILED:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def batch(
+    config_path: Path = typer.Option(Path("config.yaml"), "--config", "-c", help="Path to config.yaml."),
+    workflow: Optional[Path] = typer.Option(None, "--workflow", "-w", help="Override draft workflow path."),
+    count: Optional[int] = typer.Option(None, "--count", "-n", help="Total candidate images to draw."),
+    top_k: Optional[int] = typer.Option(None, "--top-k", "-k", help="Number of top candidates to select."),
+    reference: Optional[Path] = typer.Option(
+        None, "--reference", "-r", help="Optional reference image for consistency check."
+    ),
+    upscale_top_k: Optional[bool] = typer.Option(
+        None, "--upscale-top-k/--no-upscale-top-k", help="Run stage-2 upscale on selected Top-K images."
+    ),
+    upscale_workflow: Optional[Path] = typer.Option(
+        None, "--upscale-workflow", help="Override stage-2 upscale workflow path."
+    ),
+    prompt: Optional[str] = typer.Option(None, "--prompt", help="Override positive prompt."),
+    negative: Optional[str] = typer.Option(None, "--negative", help="Override negative prompt."),
+    cfg_scale: Optional[float] = typer.Option(None, "--cfg", help="Override CFG scale."),
+    steps: Optional[int] = typer.Option(None, "--steps", help="Override sampling steps."),
+    lora_strength: Optional[float] = typer.Option(None, "--lora-strength", help="Override LoRA strength."),
+    output_dir: Optional[Path] = typer.Option(None, "--output-dir", "-o", help="Override output directory."),
+    skip_health_check: bool = typer.Option(False, "--skip-health-check", help="Skip /system_stats check."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+) -> None:
+    """Batch draw N candidates with distinct seeds, score via VLM, and auto-select Top-K."""
+    _configure_logging(verbose)
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        console.print(f"[red]Failed to load config:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    if output_dir is not None:
+        cfg.loop.output_dir = str(output_dir)
+
+    total_count = count or cfg.batch.default_count
+    selected_k = top_k or cfg.batch.default_top_k
+    do_upscale = cfg.batch.upscale_top_k if upscale_top_k is None else upscale_top_k
+    ref_path = reference or (Path(cfg.loop.reference_image) if cfg.loop.reference_image else None)
+    wf_path = workflow or Path(cfg.workflow.effective_draft_path)
+
+    try:
+        wf_data = load_workflow(wf_path)
+        node_map = resolve_nodes(wf_data, explicit_map=cfg.workflow.node_map)
+        base_params = extract_params(wf_data, node_map)
+        up_wf, up_map, up_path = _load_optional_upscale(cfg, do_upscale, upscale_workflow)
+    except (FileNotFoundError, WorkflowPatchError) as exc:
+        console.print(f"[red]Workflow error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    updates: dict[str, object] = {}
+    if prompt is not None:
+        updates["positive_prompt"] = prompt
+    if negative is not None:
+        updates["negative_prompt"] = negative
+    if cfg_scale is not None:
+        updates["cfg"] = cfg_scale
+    if steps is not None:
+        updates["steps"] = steps
+    if lora_strength is not None:
+        updates["lora_strength"] = lora_strength
+    if updates:
+        base_params = base_params.model_copy(update=updates)
+
+    with ComfyUIClient(cfg.comfyui) as comfy, VLMInspector(cfg.vlm) as inspector:
+        if not skip_health_check:
+            try:
+                comfy.check_health()
+            except ComfyUIError as exc:
+                console.print(f"[red]ComfyUI health check failed:[/red] {exc}")
+                raise typer.Exit(code=1)
+
+        runner = BatchRunner(config=cfg, comfy_client=comfy, vlm_inspector=inspector)
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total}"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task("Batch drawing & inspecting...", total=total_count)
+
+            def _on_done(idx: int, total: int, cand: BatchCandidate | None) -> None:
+                progress.advance(task_id, 1)
+
+            summary = runner.run(
+                workflow=wf_data,
+                node_map=node_map,
+                base_params=base_params,
+                workflow_path=wf_path,
+                count=total_count,
+                top_k=selected_k,
+                reference_image=ref_path,
+                upscale_workflow=up_wf,
+                upscale_node_map=up_map,
+                upscale_workflow_path=up_path,
+                on_candidate_done=_on_done,
+            )
+
+    table = Table(title=f"Batch Top-{summary.top_k} Selection · {summary.batch_id}")
+    table.add_column("Rank", justify="center", style="cyan")
+    table.add_column("Candidate", justify="center")
+    table.add_column("Seed", justify="right")
+    table.add_column("Score", justify="right")
+    table.add_column("Top-K", justify="center")
+    table.add_column("File")
+
+    for cand in sorted(summary.candidates, key=lambda c: c.rank or 9999):
+        table.add_row(
+            f"#{cand.rank}",
+            f"#{cand.candidate_index}",
+            str(cand.params.seed),
+            f"{cand.inspection.overall_score:.1f}/10",
+            "[green]YES[/green]" if cand.selected_top_k else "-",
+            str(cand.top_k_copy_path or cand.image_path),
+        )
+    console.print(table)
+    console.print(f"[bold]Top-K Dir   :[/bold] {summary.top_k_dir}")
+    console.print(f"[bold]HTML Report :[/bold] {summary.report_path}")
 
 
 if __name__ == "__main__":

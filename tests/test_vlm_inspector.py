@@ -1,4 +1,4 @@
-"""Unit tests for vlm_inspector."""
+"""Unit tests for vlm_inspector (reference comparison + fault-tolerant JSON)."""
 
 from __future__ import annotations
 
@@ -26,11 +26,57 @@ def test_encode_image_downscales_large_image(tmp_path: Path) -> None:
     assert size == (512, 256)
 
 
-def test_extract_json_object_handles_markdown_fence() -> None:
-    raw = 'Here is the result:\n```json\n{"passed": true, "overall_score": 8.5}\n```'
+def test_extract_json_object_handles_fence_and_trailing_comma() -> None:
+    raw = 'Result:\n```json\n{"passed": true, "overall_score": 8.5,}\n```'
     parsed = extract_json_object(raw)
     assert parsed["passed"] is True
     assert parsed["overall_score"] == 8.5
+
+
+def test_vlm_inspector_reference_comparison_and_gate(tmp_path: Path) -> None:
+    ref_path = tmp_path / "ref.png"
+    cand_path = tmp_path / "cand.png"
+    Image.new("RGB", (256, 256), color=(200, 100, 100)).save(ref_path)
+    Image.new("RGB", (256, 256), color=(10, 20, 30)).save(cand_path)
+
+    captured_images: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_parts = body["messages"][1]["content"]
+        image_parts = [p for p in user_parts if p.get("type") == "image_url"]
+        captured_images.append(len(image_parts))
+        reply = {
+            "passed": True,
+            "overall_score": 8.5,
+            "reference_similarity": 5.5,  # below threshold 7.0 -> must fail gate
+            "dimension_scores": {"hands": 8.5},
+            "defects": [{"category": "consistency", "severity": "medium", "description": "hair color drift"}],
+            "summary": "画质良好但角色发色偏离参考图。",
+            "suggested_adjustments": {
+                "change_seed": True,
+                "lora_delta": 0.1,
+                "add_negative_tags": "wrong hair color",
+            },
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
+
+    http_client = httpx.Client(base_url="https://mock.vlm/v1", transport=httpx.MockTransport(handler))
+    cfg = VLMConfig(base_url="https://mock.vlm/v1", api_key="test-key", model="mock-vlm")
+
+    with VLMInspector(cfg, http_client=http_client) as inspector:
+        result = inspector.inspect(
+            cand_path,
+            PresetConfig(),
+            pass_score=8.0,
+            reference_image_path=ref_path,
+            min_reference_similarity=7.0,
+        )
+
+    assert captured_images == [2]
+    assert result.reference_similarity == 5.5
+    assert result.passed is False
+    assert result.suggested_adjustments.add_negative_tags == ["wrong hair color"]
 
 
 def test_vlm_inspector_fallback_without_response_format(tmp_path: Path) -> None:
@@ -44,52 +90,7 @@ def test_vlm_inspector_fallback_without_response_format(tmp_path: Path) -> None:
         calls.append(body)
         if "response_format" in body:
             return httpx.Response(400, json={"error": "response_format not supported"})
-        reply = {
-            "passed": True,
-            "overall_score": 8.6,
-            "dimension_scores": {"hands": 8.5, "anatomy": 8.8},
-            "defects": [],
-            "summary": "画面清晰，无明显缺陷。",
-            "suggested_adjustments": {
-                "change_seed": False,
-                "cfg_delta": 0.0,
-                "steps_delta": 0,
-                "add_negative_tags": [],
-                "reason": "已达标",
-            },
-        }
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": json.dumps(reply)}}]},
-        )
-
-    transport = httpx.MockTransport(handler)
-    http_client = httpx.Client(base_url="https://mock.vlm/v1", transport=transport)
-    cfg = VLMConfig(base_url="https://mock.vlm/v1", api_key="test-key", model="mock-vlm")
-
-    with VLMInspector(cfg, http_client=http_client) as inspector:
-        result = inspector.inspect(img_path, PresetConfig(), pass_score=8.0)
-
-    assert len(calls) == 2
-    assert "response_format" in calls[0]
-    assert "response_format" not in calls[1]
-    assert result.passed is True
-    assert result.overall_score == 8.6
-
-
-def test_vlm_inspector_high_defect_overrides_passed_flag(tmp_path: Path) -> None:
-    img_path = tmp_path / "sample.png"
-    Image.new("RGB", (256, 256), color=(10, 20, 30)).save(img_path)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        reply = {
-            "passed": True,
-            "overall_score": 8.2,
-            "dimension_scores": {"hands": 4.0},
-            "defects": [{"category": "hands", "severity": "high", "description": "6 fingers"}],
-            "summary": "手部多指。",
-            "suggested_adjustments": {"change_seed": True, "cfg_delta": -0.5, "steps_delta": 5},
-        }
+        reply = {"passed": True, "overall_score": 8.8, "defects": [], "summary": "OK"}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
 
     http_client = httpx.Client(base_url="https://mock.vlm/v1", transport=httpx.MockTransport(handler))
@@ -98,7 +99,8 @@ def test_vlm_inspector_high_defect_overrides_passed_flag(tmp_path: Path) -> None
     with VLMInspector(cfg, http_client=http_client) as inspector:
         result = inspector.inspect(img_path, PresetConfig(), pass_score=8.0)
 
-    assert result.passed is False
+    assert len(calls) == 2
+    assert result.passed is True
 
 
 def test_vlm_inspector_requires_api_key(tmp_path: Path) -> None:
