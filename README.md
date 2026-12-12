@@ -74,7 +74,7 @@ export PIXLOOP_VLM_API_KEY="your-api-key"
 | --- | --- | --- |
 | **Pixloop VLM Config** | 配置云端 OpenAI 兼容 VLM 端点、模型名、API Key 环境变量、质检预设（`anime_character` / `general`）与及格阈值 | `vlm_config` |
 | **Pixloop VLM Inspector** | 将 `IMAGE` Tensor 内存直转 PIL JPEG 发往云端 VLM 质检（支持接入 `reference_image` 测一致性），并**直接在节点卡片内展示中文评分/缺陷/调参报告** | `image`, `passed`, `score`, `ref_similarity`, `report_text`, `suggested_negative`, `cfg_delta`, `steps_delta`, `lora_delta` |
-| **Pixloop Pass Gate** | 质检门控节点：通过时原样放行 `IMAGE`；未通过时触发 ComfyUI 原生 `ExecutionBlocker`，**自动跳过下游阶段二高清放大与保存，避免算力浪费** | `image` |
+| **Pixloop Pass Gate** | 质检通配门控节点（`*` 端口，支持接入 `IMAGE` 或 `LATENT`）：通过时原样放行；未通过时触发 ComfyUI 原生 `ExecutionBlocker`，**自动跳过下游阶段二高清放大与保存，避免算力浪费** | `data` |
 | **Pixloop Prompt Merger** | 将 VLM 输出的 `suggested_negative` 去重合并到基础提示词并限制最大追加条数，可直接接回 `CLIPTextEncode` | `merged_prompt` |
 
 ### 3. 两阶段生图推荐连线（草图质检 → 达标才放大）

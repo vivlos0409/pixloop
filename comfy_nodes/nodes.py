@@ -324,19 +324,36 @@ class PixloopVLMInspectorNode:
         }
 
 
+class _AnyType(str):
+    """ComfyUI wildcard type matching any slot (IMAGE, LATENT, MODEL, STRING, etc.)."""
+
+    def __eq__(self, value: object) -> bool:
+        return True
+
+    def __ne__(self, value: object) -> bool:
+        return False
+
+
+ANY_TYPE = _AnyType("*")
+
+
 class PixloopPassGateNode:
-    """Node 3: Gate downstream Stage-2 upscale/save using ComfyUI ExecutionBlocker."""
+    """Node 3: Gate downstream Stage-2 upscale/save using ComfyUI ExecutionBlocker.
+
+    Uses a ComfyUI wildcard (`*`) slot so it can gate either `IMAGE` (before SaveImage)
+    or `LATENT` (between Stage-1 KSampler and Stage-2 LatentUpscaleBy).
+    """
 
     CATEGORY = "Pixloop"
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("image",)
+    RETURN_TYPES = (ANY_TYPE,)
+    RETURN_NAMES = ("data",)
     FUNCTION = "gate"
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "image": ("IMAGE",),
+                "data": (ANY_TYPE,),
                 "passed": ("BOOLEAN", {"default": True}),
                 "block_on_fail": ("BOOLEAN", {"default": True}),
             },
@@ -350,7 +367,7 @@ class PixloopPassGateNode:
 
     def gate(
         self,
-        image: Any,
+        data: Any,
         passed: bool,
         block_on_fail: bool = True,
         fail_message: str = "Pixloop VLM quality gate failed.",
@@ -358,7 +375,7 @@ class PixloopPassGateNode:
         if block_on_fail and not passed:
             logger.info("PixloopPassGateNode blocked downstream execution: %s", fail_message)
             return (ExecutionBlocker(fail_message),)
-        return (image,)
+        return (data,)
 
 
 class PixloopPromptMergerNode:

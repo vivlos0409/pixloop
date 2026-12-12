@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from comfy_nodes.nodes import (  # noqa: E402
+    ANY_TYPE,
     ExecutionBlocker,
     NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS,
@@ -261,18 +262,26 @@ def test_vlm_inspector_node_fail_and_pass_with_reference_mock() -> None:
 def test_pass_gate_node_blocks_on_fail_and_passes_otherwise() -> None:
     gate = PixloopPassGateNode()
     fake_img = _make_fake_tensor(4, 4)
+    fake_latent = {"samples": [[[0.0]]]}
 
-    # Passed -> returns original image
-    (out_pass,) = gate.gate(image=fake_img, passed=True, block_on_fail=True)
+    # Wildcard type matches both IMAGE and LATENT
+    assert ANY_TYPE == "IMAGE"
+    assert ANY_TYPE == "LATENT"
+    assert not (ANY_TYPE != "LATENT")
+
+    # Passed -> returns original IMAGE or LATENT
+    (out_pass,) = gate.gate(data=fake_img, passed=True, block_on_fail=True)
     assert out_pass is fake_img
+    (out_latent,) = gate.gate(data=fake_latent, passed=True, block_on_fail=True)
+    assert out_latent is fake_latent
 
-    # Failed with block_on_fail=False -> returns original image
-    (out_noblock,) = gate.gate(image=fake_img, passed=False, block_on_fail=False)
+    # Failed with block_on_fail=False -> returns original data
+    (out_noblock,) = gate.gate(data=fake_img, passed=False, block_on_fail=False)
     assert out_noblock is fake_img
 
     # Failed with block_on_fail=True -> returns ExecutionBlocker
     (out_blocked,) = gate.gate(
-        image=fake_img,
+        data=fake_latent,
         passed=False,
         block_on_fail=True,
         fail_message="质检未达标，跳过放大",
