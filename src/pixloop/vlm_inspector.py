@@ -28,25 +28,33 @@ class VLMInspectionError(RuntimeError):
     """Raised when VLM API request or structured output parsing fails."""
 
 
+def encode_pil_image_to_data_url(
+    image: Image.Image,
+    max_size: int = 1024,
+    jpeg_quality: int = 85,
+) -> tuple[str, tuple[int, int]]:
+    """Proportionally downscale and encode an in-memory PIL Image as a JPEG data URL."""
+    rgb = image.convert("RGB")
+    if max(rgb.size) > max_size:
+        rgb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    encoded_size = rgb.size
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", encoded_size
+
+
 def encode_image_to_data_url(
     image_path: Path,
     max_size: int = 1024,
     jpeg_quality: int = 85,
 ) -> tuple[str, tuple[int, int]]:
-    """Load, proportionally downscale if needed, and encode an image as a JPEG data URL."""
+    """Load, proportionally downscale if needed, and encode an image file as a JPEG data URL."""
     if not image_path.exists():
         raise FileNotFoundError(f"Image not found: {image_path}")
 
     with Image.open(image_path) as img:
-        rgb = img.convert("RGB")
-        if max(rgb.size) > max_size:
-            rgb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-        encoded_size = rgb.size
-        buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
-
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}", encoded_size
+        return encode_pil_image_to_data_url(img, max_size=max_size, jpeg_quality=jpeg_quality)
 
 
 def _try_parse_json_dict(candidate: str) -> dict[str, Any] | None:
@@ -376,41 +384,26 @@ class VLMInspector:
         repaired_text = self._extract_content_text(repair_resp)
         return extract_json_object(repaired_text), self._parse_usage(repair_resp)
 
-    def inspect(
+    def _inspect_encoded(
         self,
-        image_path: Path,
+        cand_url: str,
         preset: PresetConfig,
         pass_score: float = 8.0,
         params: GenerationParams | None = None,
-        reference_image_path: Path | None = None,
+        ref_url: str | None = None,
         min_reference_similarity: float = 7.0,
     ) -> InspectionResult:
-        """Compress image(s), invoke cloud VLM, and parse structured InspectionResult."""
         if not self.config.api_key:
             raise VLMInspectionError(
                 "VLM api_key is empty. Set PIXLOOP_VLM_API_KEY or configure vlm.api_key in config.yaml."
             )
 
-        has_ref = reference_image_path is not None
+        has_ref = ref_url is not None
         user_content: list[dict[str, Any]] = [
             {"type": "text", "text": build_user_text(params, has_reference=has_ref)}
         ]
-
-        if reference_image_path is not None:
-            ref_url, ref_size = encode_image_to_data_url(
-                image_path=reference_image_path,
-                max_size=self.config.max_image_size,
-                jpeg_quality=self.config.jpeg_quality,
-            )
-            logger.debug("Encoded reference %s to JPEG %dx%d", reference_image_path.name, *ref_size)
+        if ref_url is not None:
             user_content.append({"type": "image_url", "image_url": {"url": ref_url}})
-
-        cand_url, cand_size = encode_image_to_data_url(
-            image_path=image_path,
-            max_size=self.config.max_image_size,
-            jpeg_quality=self.config.jpeg_quality,
-        )
-        logger.debug("Encoded candidate %s to JPEG %dx%d", image_path.name, *cand_size)
         user_content.append({"type": "image_url", "image_url": {"url": cand_url}})
 
         payload: dict[str, Any] = {
@@ -456,7 +449,6 @@ class VLMInspector:
                 f"VLM JSON did not match InspectionResult schema: {exc}"
             ) from exc
 
-        # Deterministic pass gate: score threshold + no high-severity defects + reference similarity threshold
         has_high_defect = any(d.severity == "high" for d in result.defects)
         ref_ok = True
         if has_ref and result.reference_similarity is not None:
@@ -465,3 +457,74 @@ class VLMInspector:
         result.token_usage = usage
         result.raw_response = content
         return result
+
+    def inspect_pil(
+        self,
+        image: Image.Image,
+        preset: PresetConfig,
+        pass_score: float = 8.0,
+        params: GenerationParams | None = None,
+        reference_image: Image.Image | None = None,
+        min_reference_similarity: float = 7.0,
+    ) -> InspectionResult:
+        """Inspect an in-memory PIL Image (used by ComfyUI custom nodes without disk temp files)."""
+        ref_url: str | None = None
+        if reference_image is not None:
+            ref_url, _ = encode_pil_image_to_data_url(
+                reference_image,
+                max_size=self.config.max_image_size,
+                jpeg_quality=self.config.jpeg_quality,
+            )
+        cand_url, _ = encode_pil_image_to_data_url(
+            image,
+            max_size=self.config.max_image_size,
+            jpeg_quality=self.config.jpeg_quality,
+        )
+        return self._inspect_encoded(
+            cand_url=cand_url,
+            preset=preset,
+            pass_score=pass_score,
+            params=params,
+            ref_url=ref_url,
+            min_reference_similarity=min_reference_similarity,
+        )
+
+    def inspect(
+        self,
+        image_path: Path,
+        preset: PresetConfig,
+        pass_score: float = 8.0,
+        params: GenerationParams | None = None,
+        reference_image_path: Path | None = None,
+        min_reference_similarity: float = 7.0,
+    ) -> InspectionResult:
+        """Compress image file(s), invoke cloud VLM, and parse structured InspectionResult."""
+        if not self.config.api_key:
+            raise VLMInspectionError(
+                "VLM api_key is empty. Set PIXLOOP_VLM_API_KEY or configure vlm.api_key in config.yaml."
+            )
+
+        ref_url: str | None = None
+        if reference_image_path is not None:
+            ref_url, ref_size = encode_image_to_data_url(
+                image_path=reference_image_path,
+                max_size=self.config.max_image_size,
+                jpeg_quality=self.config.jpeg_quality,
+            )
+            logger.debug("Encoded reference %s to JPEG %dx%d", reference_image_path.name, *ref_size)
+
+        cand_url, cand_size = encode_image_to_data_url(
+            image_path=image_path,
+            max_size=self.config.max_image_size,
+            jpeg_quality=self.config.jpeg_quality,
+        )
+        logger.debug("Encoded candidate %s to JPEG %dx%d", image_path.name, *cand_size)
+
+        return self._inspect_encoded(
+            cand_url=cand_url,
+            preset=preset,
+            pass_score=pass_score,
+            params=params,
+            ref_url=ref_url,
+            min_reference_similarity=min_reference_similarity,
+        )

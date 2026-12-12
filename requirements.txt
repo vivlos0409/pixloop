@@ -1,0 +1,6 @@
+# Lightweight dependencies for ComfyUI custom nodes mode.
+# Intentionally excludes torch/numpy to preserve ComfyUI's own PyTorch/CUDA environment.
+httpx>=0.27.0
+pydantic>=2.7.0
+Pillow>=10.3.0
+PyYAML>=6.0.1
