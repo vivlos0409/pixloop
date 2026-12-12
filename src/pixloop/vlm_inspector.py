@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +15,13 @@ import httpx
 from PIL import Image
 
 from pixloop.config import PresetConfig, VLMConfig
-from pixloop.models import GenerationParams, InspectionResult
+from pixloop.models import GenerationParams, InspectionResult, TokenUsage
 
 logger = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 class VLMInspectionError(RuntimeError):
@@ -253,25 +255,126 @@ class VLMInspector:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 
-    def _call_chat_completions(self, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = self._http.post("/chat/completions", headers=self._headers(), json=payload)
-        if resp.status_code == 400 and "response_format" in payload:
-            logger.warning("VLM endpoint rejected response_format=json_object; retrying without it.")
-            fallback_payload = dict(payload)
-            fallback_payload.pop("response_format", None)
-            resp = self._http.post(
-                "/chat/completions", headers=self._headers(), json=fallback_payload
-            )
+    @staticmethod
+    def _parse_usage(response_json: dict[str, Any]) -> TokenUsage | None:
+        raw_usage = response_json.get("usage")
+        if not isinstance(raw_usage, dict):
+            return None
+        prompt_t = int(raw_usage.get("prompt_tokens") or 0)
+        comp_t = int(raw_usage.get("completion_tokens") or 0)
+        total_t = int(raw_usage.get("total_tokens") or (prompt_t + comp_t))
+        return TokenUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            total_tokens=total_t,
+        )
 
+    @staticmethod
+    def _merge_usage(a: TokenUsage | None, b: TokenUsage | None) -> TokenUsage | None:
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return TokenUsage(
+            prompt_tokens=a.prompt_tokens + b.prompt_tokens,
+            completion_tokens=a.completion_tokens + b.completion_tokens,
+            total_tokens=a.total_tokens + b.total_tokens,
+        )
+
+    def _call_chat_completions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        attempts = max(1, int(self.config.max_retries))
+        backoff = float(self.config.retry_backoff_seconds)
+        active_payload = dict(payload)
+        last_exc: Exception | None = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = self._http.post(
+                    "/chat/completions", headers=self._headers(), json=active_payload
+                )
+                if resp.status_code == 400 and "response_format" in active_payload:
+                    logger.warning(
+                        "VLM endpoint rejected response_format=json_object; retrying without it."
+                    )
+                    active_payload.pop("response_format", None)
+                    resp = self._http.post(
+                        "/chat/completions", headers=self._headers(), json=active_payload
+                    )
+
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < attempts:
+                    delay = backoff * (2 ** (attempt - 1))
+                    logger.warning(
+                        "VLM HTTP %d (attempt %d/%d); retrying in %.1fs...",
+                        resp.status_code,
+                        attempt,
+                        attempts,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.HTTPStatusError as exc:
+                body_preview = exc.response.text[:400]
+                raise VLMInspectionError(
+                    f"VLM API HTTP {exc.response.status_code}: {body_preview}"
+                ) from exc
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt < attempts:
+                    delay = backoff * (2 ** (attempt - 1))
+                    logger.warning(
+                        "VLM transport error '%s' (attempt %d/%d); retrying in %.1fs...",
+                        exc,
+                        attempt,
+                        attempts,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise VLMInspectionError(f"VLM request failed after {attempts} attempts: {exc}") from exc
+
+        raise VLMInspectionError(f"VLM request failed after {attempts} attempts: {last_exc}")
+
+    @staticmethod
+    def _extract_content_text(response_json: dict[str, Any]) -> str:
         try:
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            body_preview = resp.text[:400]
+            content = response_json["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
             raise VLMInspectionError(
-                f"VLM API HTTP {resp.status_code}: {body_preview}"
+                f"Unexpected VLM response structure: {str(response_json)[:300]}"
             ) from exc
 
-        return resp.json()
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        return str(content)
+
+    def _repair_malformed_json(self, bad_text: str) -> tuple[dict[str, Any], TokenUsage | None]:
+        """Ask the model once to convert malformed output into strict valid JSON."""
+        repair_payload: dict[str, Any] = {
+            "model": self.config.model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Convert the user's malformed inspection output into a single strictly valid JSON object "
+                        "matching keys: passed, overall_score, reference_similarity, dimension_scores, defects, "
+                        "summary, suggested_adjustments. Respond ONLY with raw JSON."
+                    ),
+                },
+                {"role": "user", "content": bad_text[:4000]},
+            ],
+        }
+        repair_resp = self._call_chat_completions(repair_payload)
+        repaired_text = self._extract_content_text(repair_resp)
+        return extract_json_object(repaired_text), self._parse_usage(repair_resp)
 
     def inspect(
         self,
@@ -335,19 +438,17 @@ class VLMInspector:
         except Exception as exc:
             raise VLMInspectionError(f"VLM request failed: {exc}") from exc
 
+        usage = self._parse_usage(response_json)
+        content = self._extract_content_text(response_json)
+
         try:
-            content = response_json["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise VLMInspectionError(
-                f"Unexpected VLM response structure: {str(response_json)[:300]}"
-            ) from exc
+            raw_obj = extract_json_object(content)
+        except VLMInspectionError:
+            logger.warning("VLM returned malformed JSON; attempting one automatic JSON repair pass.")
+            raw_obj, repair_usage = self._repair_malformed_json(content)
+            usage = self._merge_usage(usage, repair_usage)
 
-        if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") for part in content if isinstance(part, dict)
-            )
-
-        parsed = _coerce_raw_payload(extract_json_object(str(content)))
+        parsed = _coerce_raw_payload(raw_obj)
         try:
             result = InspectionResult.model_validate(parsed)
         except Exception as exc:
@@ -361,5 +462,6 @@ class VLMInspector:
         if has_ref and result.reference_similarity is not None:
             ref_ok = result.reference_similarity >= min_reference_similarity
         result.passed = bool(result.overall_score >= pass_score and not has_high_defect and ref_ok)
-        result.raw_response = str(content)
+        result.token_usage = usage
+        result.raw_response = content
         return result

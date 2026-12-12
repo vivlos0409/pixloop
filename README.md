@@ -1,6 +1,9 @@
 # pixloop
 
-> 本地 **ComfyUI 生图 + 云端 VLM 自动视觉质检重绘闭环** CLI 工具（完整进阶版 v0.2.0）
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+
+> 本地 **ComfyUI 生图 + 云端 VLM 自动视觉质检重绘闭环** CLI 工具（v0.2.1）
 
 ## 项目简介
 
@@ -32,10 +35,10 @@ draft_workflow.json (+ 可选参考图)
 
 ## 核心特性
 
-- **零本地显存占用的视觉质检**：VLM 默认调用 OpenAI 兼容云端 API（支持 OpenAI / Gemini OpenAI 兼容端 / Claude 网关 / DeepSeek / 自建反代），图片发送前自动等比缩放为 JPEG Base64，内置 JSON 容错解析（处理 markdown 代码块、尾逗号、缺省字段与 `response_format` 降级）。
+- **零本地显存占用的视觉质检**：VLM 默认调用 OpenAI 兼容云端 API（支持 OpenAI / Gemini OpenAI 兼容端 / Claude 网关 / DeepSeek / 自建反代），图片发送前自动等比缩放为 JPEG Base64，内置 **429/5xx 指数退避重试、坏 JSON 自动修正重试、Token 用量统计** 与 `response_format` 降级。
 - **两阶段高清放大路由**：阶段一使用 `draft_workflow.json` 低清快速抽卡质检，达标后自动通过 `/upload/image` 上传至 ComfyUI 并触发阶段二 `upscale_workflow.json` 高清放大与细节修复（可选终检）。
 - **参考图一致性校验**：传入 `--reference <path>` 时，将参考图与生成图一并交由 VLM 对比人物/画风/服饰一致性，输出 `reference_similarity` 分数并纳入达标门控。
-- **动态工作流解析与 LoRA 权重映射**：自动识别 `KSampler` / `KSamplerAdvanced`、上游 Positive/Negative 文本节点、`LoraLoader` / `LoraLoaderModelOnly`、`EmptyLatentImage`、`LoadImage` 与 `SaveImage`，亦支持在 `config.yaml` 中显式覆盖 `node_map`。
+- **动态工作流解析与多架构兼容**：自动识别传统 `KSampler` / `KSamplerAdvanced`、**Flux / SD3.5 分离式节点（`SamplerCustomAdvanced` + `RandomNoise` + `FluxGuidance` + `BasicScheduler`）**、上游链接 Seed 节点、Positive/Negative 文本节点、`LoraLoader`、`EmptyLatentImage`、`LoadImage` 与 `SaveImage`，亦支持在 `config.yaml` 中显式覆盖 `node_map`。
 - **安全边界保护的调参引擎**：对 `CFG / Steps / LoRA 权重` 严格执行单步步幅上限与全局 `[min, max]` 裁剪，对负面词去重并设累计数量上限。
 - **实时落盘与断点续跑**：每轮结束后立即持久化 `run_summary.json`（含下一轮参数、已用种子与状态），异常中断后可通过 `pixloop resume <run_dir>` 无缝续跑。
 - **批量抽卡与 Top-K 自动精选**：`pixloop batch` 连续抽取 N 张不同 Seed 候选图，由 VLM 统一打分排序，自动将 Top-K 复制归档至 `top_k/`（可选对 Top-K 自动执行阶段二放大）并生成批量对比 HTML 报告。
@@ -71,7 +74,10 @@ export PIXLOOP_VLM_API_KEY="your-api-key"
 ### 3. 常用命令
 
 ```bash
-# 1) 检查工作流节点自动识别与初始参数（含 LoRA / LoadImage）
+# 0) 在新目录一键初始化 config.yaml 与阶段一/阶段二占位工作流
+pixloop init
+
+# 1) 检查工作流节点自动识别与初始参数（兼容 SD/SDXL/Anima/Flux）
 pixloop inspect-workflow workflows/draft_workflow.json
 
 # 2) 测试云端 VLM 连通性与结构化输出（支持 --reference 测一致性对比）

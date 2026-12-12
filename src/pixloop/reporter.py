@@ -486,6 +486,12 @@ def generate_html_report(
         )
 
     ref_panel = _render_reference_panel(summary.reference_image, report_dir, embed_images)
+    token_usage = summary.total_token_usage
+    token_str = (
+        f"{token_usage.total_tokens:,} (in {token_usage.prompt_tokens:,} / out {token_usage.completion_tokens:,})"
+        if token_usage.total_tokens > 0
+        else "-"
+    )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -508,6 +514,7 @@ def generate_html_report(
         <div class="meta-box"><span class="k">达标阈值</span><span class="v">{summary.pass_score:.1f} / 10</span></div>
         <div class="meta-box"><span class="k">两阶段放大</span><span class="v">{"已启用" if summary.upscale_enabled else "关闭"}</span></div>
         <div class="meta-box"><span class="k">VLM 模型</span><span class="v">{_escape(summary.vlm_model)}</span></div>
+        <div class="meta-box"><span class="k">VLM Token</span><span class="v">{_escape(token_str)}</span></div>
         <div class="meta-box"><span class="k">质检预设</span><span class="v">{_escape(summary.preset)}</span></div>
         <div class="meta-box"><span class="k">总耗时</span><span class="v">{total_seconds:.1f}s</span></div>
       </div>
@@ -610,6 +617,12 @@ def generate_batch_html_report(
         if not c.selected_top_k
     )
     ref_panel = _render_reference_panel(summary.reference_image, report_dir, embed_images)
+    token_usage = summary.total_token_usage
+    token_str = (
+        f"{token_usage.total_tokens:,} (in {token_usage.prompt_tokens:,} / out {token_usage.completion_tokens:,})"
+        if token_usage.total_tokens > 0
+        else "-"
+    )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -631,6 +644,7 @@ def generate_batch_html_report(
         <div class="meta-box"><span class="k">精选 Top-K</span><span class="v">{summary.top_k}</span></div>
         <div class="meta-box"><span class="k">失败数</span><span class="v">{summary.failed_count}</span></div>
         <div class="meta-box"><span class="k">VLM 模型</span><span class="v">{_escape(summary.vlm_model)}</span></div>
+        <div class="meta-box"><span class="k">VLM Token</span><span class="v">{_escape(token_str)}</span></div>
         <div class="meta-box"><span class="k">质检预设</span><span class="v">{_escape(summary.preset)}</span></div>
         <div class="meta-box"><span class="k">总耗时</span><span class="v">{total_seconds:.1f}s</span></div>
       </div>

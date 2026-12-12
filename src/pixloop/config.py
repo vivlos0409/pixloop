@@ -48,6 +48,8 @@ class VLMConfig(BaseModel):
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     max_image_size: int = Field(default=1024, ge=256, le=4096)
     jpeg_quality: int = Field(default=85, ge=40, le=100)
+    max_retries: int = Field(default=3, ge=1, le=8)
+    retry_backoff_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
 
 
 class NodeMapConfig(BaseModel):

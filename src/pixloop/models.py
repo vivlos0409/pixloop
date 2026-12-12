@@ -56,6 +56,14 @@ class SuggestedAdjustments(BaseModel):
     reason: str = ""
 
 
+class TokenUsage(BaseModel):
+    """Token consumption reported by the OpenAI-compatible VLM endpoint."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
 class InspectionResult(BaseModel):
     """Structured visual inspection result from the VLM."""
 
@@ -66,6 +74,7 @@ class InspectionResult(BaseModel):
     defects: list[DefectItem] = Field(default_factory=list)
     summary: str = ""
     suggested_adjustments: SuggestedAdjustments = Field(default_factory=SuggestedAdjustments)
+    token_usage: TokenUsage | None = None
     raw_response: str | None = Field(default=None, exclude=True)
 
 
@@ -119,6 +128,23 @@ class LoopSummary(BaseModel):
     added_negative_count: int = 0
     started_at: datetime = Field(default_factory=datetime.now)
     finished_at: datetime | None = None
+
+    @property
+    def total_token_usage(self) -> TokenUsage:
+        prompt_t = 0
+        comp_t = 0
+        total_t = 0
+        for cand in self.candidates:
+            for insp in (cand.inspection, cand.upscaled_inspection):
+                if insp and insp.token_usage:
+                    prompt_t += insp.token_usage.prompt_tokens
+                    comp_t += insp.token_usage.completion_tokens
+                    total_t += insp.token_usage.total_tokens
+        return TokenUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            total_tokens=total_t or (prompt_t + comp_t),
+        )
     error_message: str | None = None
 
     @property
@@ -129,6 +155,23 @@ class LoopSummary(BaseModel):
             if record.round_index == self.best_round_index:
                 return record
         return None
+
+    @property
+    def total_token_usage(self) -> TokenUsage:
+        prompt_t = 0
+        comp_t = 0
+        total_t = 0
+        records = list(self.rounds) + ([self.upscaled_round] if self.upscaled_round else [])
+        for rec in records:
+            if rec.inspection and rec.inspection.token_usage:
+                prompt_t += rec.inspection.token_usage.prompt_tokens
+                comp_t += rec.inspection.token_usage.completion_tokens
+                total_t += rec.inspection.token_usage.total_tokens
+        return TokenUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            total_tokens=total_t or (prompt_t + comp_t),
+        )
 
 
 class BatchCandidate(BaseModel):
@@ -168,3 +211,20 @@ class BatchSummary(BaseModel):
     failed_count: int = 0
     started_at: datetime = Field(default_factory=datetime.now)
     finished_at: datetime | None = None
+
+    @property
+    def total_token_usage(self) -> TokenUsage:
+        prompt_t = 0
+        comp_t = 0
+        total_t = 0
+        for cand in self.candidates:
+            for insp in (cand.inspection, cand.upscaled_inspection):
+                if insp and insp.token_usage:
+                    prompt_t += insp.token_usage.prompt_tokens
+                    comp_t += insp.token_usage.completion_tokens
+                    total_t += insp.token_usage.total_tokens
+        return TokenUsage(
+            prompt_tokens=prompt_t,
+            completion_tokens=comp_t,
+            total_tokens=total_t or (prompt_t + comp_t),
+        )

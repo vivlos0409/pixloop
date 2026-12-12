@@ -99,3 +99,62 @@ def test_explicit_node_map_override() -> None:
     assert node_map.seed_key == "noise_seed"
     params = extract_params(wf, node_map)
     assert params.seed == 77
+
+
+def test_flux_sampler_custom_advanced_and_linked_seed() -> None:
+    flux_wf = {
+        "1": {"class_type": "RandomNoise", "inputs": {"noise_seed": 2026}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "1girl, cyberpunk city"}},
+        "3": {"class_type": "FluxGuidance", "inputs": {"conditioning": ["2", 0], "guidance": 3.5}},
+        "4": {"class_type": "BasicGuider", "inputs": {"model": ["9", 0], "conditioning": ["3", 0]}},
+        "5": {"class_type": "BasicScheduler", "inputs": {"model": ["9", 0], "steps": 24, "denoise": 1.0}},
+        "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 1024, "height": 1024}},
+        "7": {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["1", 0],
+                "guider": ["4", 0],
+                "sigmas": ["5", 0],
+                "latent_image": ["6", 0],
+            },
+        },
+        "8": {"class_type": "SaveImage", "inputs": {"filename_prefix": "flux"}},
+        "9": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux1-dev.safetensors"}},
+    }
+    node_map = resolve_nodes(flux_wf)
+    assert node_map.sampler_id == "7"
+    assert node_map.effective_seed_node_id == "1"
+    assert node_map.seed_key == "noise_seed"
+    assert node_map.effective_cfg_node_id == "3"
+    assert node_map.cfg_key == "guidance"
+    assert node_map.effective_steps_node_id == "5"
+    assert node_map.positive_id == "2"
+
+    params = extract_params(flux_wf, node_map)
+    assert params.seed == 2026
+    assert params.cfg == 3.5
+    assert params.steps == 24
+    assert params.positive_prompt == "1girl, cyberpunk city"
+
+    patched = patch_workflow(
+        flux_wf,
+        node_map,
+        params.model_copy(update={"seed": 8888, "cfg": 4.0, "steps": 30}),
+    )
+    assert patched["1"]["inputs"]["noise_seed"] == 8888
+    assert patched["3"]["inputs"]["guidance"] == 4.0
+    assert patched["5"]["inputs"]["steps"] == 30
+
+
+def test_ksampler_with_linked_upstream_seed_node() -> None:
+    wf = _sample_draft_workflow()
+    wf["20"] = {"class_type": "Seed (rgthree)", "inputs": {"seed": 54321}}
+    wf["3"]["inputs"]["seed"] = ["20", 0]
+    node_map = resolve_nodes(wf)
+    assert node_map.effective_seed_node_id == "20"
+    params = extract_params(wf, node_map)
+    assert params.seed == 54321
+    patched = patch_workflow(wf, node_map, params.model_copy(update={"seed": 99999}))
+    assert patched["20"]["inputs"]["seed"] == 99999
+    assert patched["3"]["inputs"]["seed"] == ["20", 0]
+

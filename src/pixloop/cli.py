@@ -99,6 +99,12 @@ def _print_run_summary(summary: LoopSummary) -> None:
         info_lines.append(f"Best Draft  : {summary.best_round.image_path}")
     if summary.upscaled_round is not None:
         info_lines.append(f"Upscaled    : {summary.upscaled_round.image_path}")
+    usage = summary.total_token_usage
+    if usage.total_tokens > 0:
+        info_lines.append(
+            f"VLM Tokens  : {usage.total_tokens:,} "
+            f"(prompt={usage.prompt_tokens:,}, completion={usage.completion_tokens:,})"
+        )
     if summary.report_path is not None:
         info_lines.append(f"HTML Report : {summary.report_path}")
     if summary.error_message:
@@ -130,6 +136,104 @@ def version() -> None:
     console.print(f"pixloop [bold cyan]{__version__}[/bold cyan]")
 
 
+@app.command()
+def init(
+    target_dir: Path = typer.Option(Path("."), "--dir", "-d", help="Directory to initialize."),
+    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing template files."),
+) -> None:
+    """Initialize starter config.yaml and placeholder draft/upscale ComfyUI workflows."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    pkg_root = Path(__file__).resolve().parent.parent.parent
+
+    config_template = (
+        (pkg_root / "config.yaml").read_text(encoding="utf-8")
+        if (pkg_root / "config.yaml").exists()
+        else (
+            'comfyui:\n  base_url: "http://127.0.0.1:8188"\n'
+            'vlm:\n  base_url: "https://api.openai.com/v1"\n'
+            '  api_key: "${PIXLOOP_VLM_API_KEY}"\n  model: "gpt-4o-mini"\n'
+            'workflow:\n  draft_path: "workflows/draft_workflow.json"\n'
+            '  upscale_path: "workflows/upscale_workflow.json"\n'
+        )
+    )
+    draft_template = (
+        (pkg_root / "workflows" / "draft_workflow.json").read_text(encoding="utf-8")
+        if (pkg_root / "workflows" / "draft_workflow.json").exists()
+        else json.dumps(
+            {
+                "3": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "cfg": 5.0,
+                        "denoise": 1.0,
+                        "latent_image": ["5", 0],
+                        "model": ["4", 0],
+                        "negative": ["7", 0],
+                        "positive": ["6", 0],
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "seed": 424242,
+                        "steps": 28,
+                    },
+                },
+                "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "REPLACE.safetensors"}},
+                "5": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1, "height": 1024, "width": 768}},
+                "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["4", 1], "text": "masterpiece, 1girl"}},
+                "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["4", 1], "text": "lowres, bad hands"}},
+                "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+                "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "pixloop_draft", "images": ["8", 0]}},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    upscale_template = (
+        (pkg_root / "workflows" / "upscale_workflow.json").read_text(encoding="utf-8")
+        if (pkg_root / "workflows" / "upscale_workflow.json").exists()
+        else json.dumps(
+            {
+                "1": {"class_type": "LoadImage", "inputs": {"image": "INPUT_DRAFT_IMAGE.png"}},
+                "3": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "cfg": 5.0,
+                        "denoise": 0.35,
+                        "latent_image": ["5", 0],
+                        "model": ["4", 0],
+                        "negative": ["7", 0],
+                        "positive": ["6", 0],
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "seed": 424242,
+                        "steps": 24,
+                    },
+                },
+                "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "REPLACE.safetensors"}},
+                "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["1", 0], "vae": ["4", 2]}},
+                "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["4", 1], "text": "masterpiece, sharp focus"}},
+                "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["4", 1], "text": "lowres, blurry"}},
+                "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
+                "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "pixloop_upscale", "images": ["8", 0]}},
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+    files_to_create = [
+        (target_dir / "config.yaml", config_template),
+        (target_dir / "workflows" / "draft_workflow.json", draft_template),
+        (target_dir / "workflows" / "upscale_workflow.json", upscale_template),
+    ]
+    for dest, content in files_to_create:
+        if dest.exists() and not force:
+            console.print(f"[yellow][skip][/yellow] {dest} already exists (use --force to overwrite).")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            console.print(f"[green][ok][/green] Created {dest}")
+
+
 @app.command("inspect-workflow")
 def inspect_workflow(
     workflow_path: Optional[Path] = typer.Argument(None, help="Path to workflow JSON."),
@@ -158,7 +262,10 @@ def inspect_workflow(
 
     console.print(f"[bold]Workflow:[/bold] {resolved_wf_path}")
     console.print(
-        f"[bold]Resolved nodes:[/bold] sampler={node_map.sampler_id} ({node_map.seed_key}), "
+        f"[bold]Resolved nodes:[/bold] sampler={node_map.sampler_id}, "
+        f"seed={node_map.effective_seed_node_id}.{node_map.seed_key}, "
+        f"cfg={node_map.effective_cfg_node_id}.{node_map.cfg_key}, "
+        f"steps={node_map.effective_steps_node_id}, "
         f"positive={node_map.positive_id}, negative={node_map.negative_id}, "
         f"latent={node_map.latent_id}, lora={node_map.lora_id}, "
         f"load_image={node_map.load_image_id}, save={node_map.save_id}"
@@ -484,6 +591,12 @@ def batch(
             str(cand.top_k_copy_path or cand.image_path),
         )
     console.print(table)
+    batch_usage = summary.total_token_usage
+    if batch_usage.total_tokens > 0:
+        console.print(
+            f"[bold]VLM Tokens  :[/bold] {batch_usage.total_tokens:,} "
+            f"(prompt={batch_usage.prompt_tokens:,}, completion={batch_usage.completion_tokens:,})"
+        )
     console.print(f"[bold]Top-K Dir   :[/bold] {summary.top_k_dir}")
     console.print(f"[bold]HTML Report :[/bold] {summary.report_path}")
 

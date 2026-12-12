@@ -15,6 +15,8 @@ vlm:
   temperature: 0.1
   max_image_size: 1024
   jpeg_quality: 85
+  max_retries: 3
+  retry_backoff_seconds: 1.0
 
 workflow:
   # 阶段一：低清快速抽卡工作流（API Format）

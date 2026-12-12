@@ -109,3 +109,83 @@ def test_vlm_inspector_requires_api_key(tmp_path: Path) -> None:
     inspector = VLMInspector(VLMConfig(api_key=""))
     with pytest.raises(VLMInspectionError, match="api_key is empty"):
         inspector.inspect(img_path, PresetConfig())
+
+
+def test_vlm_inspector_retries_on_429_and_records_token_usage(tmp_path: Path) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGB", (128, 128), color=(30, 40, 50)).save(img_path)
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return httpx.Response(429, json={"error": "rate limit"})
+        reply = {"passed": True, "overall_score": 8.7, "defects": [], "summary": "通过"}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(reply)}}],
+                "usage": {"prompt_tokens": 350, "completion_tokens": 90, "total_tokens": 440},
+            },
+        )
+
+    http_client = httpx.Client(base_url="https://mock.vlm/v1", transport=httpx.MockTransport(handler))
+    cfg = VLMConfig(
+        base_url="https://mock.vlm/v1",
+        api_key="test-key",
+        model="mock-vlm",
+        max_retries=3,
+        retry_backoff_seconds=0.0,
+    )
+    with VLMInspector(cfg, http_client=http_client) as inspector:
+        result = inspector.inspect(img_path, PresetConfig(), pass_score=8.0)
+
+    assert attempts == 3
+    assert result.passed is True
+    assert result.token_usage is not None
+    assert result.token_usage.total_tokens == 440
+
+
+def test_vlm_inspector_auto_repairs_malformed_json(tmp_path: Path) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGB", (128, 128), color=(30, 40, 50)).save(img_path)
+
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Not valid JSON at all!"}}],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 20, "total_tokens": 320},
+                },
+            )
+        repaired = {"passed": True, "overall_score": 8.4, "defects": [], "summary": "修复后解析成功"}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(repaired)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80},
+            },
+        )
+
+    http_client = httpx.Client(base_url="https://mock.vlm/v1", transport=httpx.MockTransport(handler))
+    cfg = VLMConfig(
+        base_url="https://mock.vlm/v1",
+        api_key="test-key",
+        model="mock-vlm",
+        retry_backoff_seconds=0.0,
+    )
+    with VLMInspector(cfg, http_client=http_client) as inspector:
+        result = inspector.inspect(img_path, PresetConfig(), pass_score=8.0)
+
+    assert call_count == 2
+    assert result.passed is True
+    assert result.token_usage is not None
+    assert result.token_usage.total_tokens == 400
+
